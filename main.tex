@@ -35,12 +35,12 @@
 \newcommand{\Prob}{\mathbb{P}}
 \newcommand{\1}{\mathbf{1}}
 
-\icmltitlerunning{Eliminate, Don't Skip: Decision-Aligned Adaptive Compute for Generative Recommendation}
+\icmltitlerunning{Beyond the Router: Causal Top-K Attribution and Two-Regime Adaptive Compute for Generative Recommendation}
 
 \begin{document}
 
 \twocolumn[
-\icmltitle{Eliminate, Don't Skip: Decision-Aligned Adaptive Compute and\\ Batch-Invariant Ragged Pruning for Generative Recommendation}
+\icmltitle{Beyond the Router: Causal Top-K Attribution, Ranking Funnels,\\ and Two-Regime Adaptive Compute for Generative Recommendation}
 
 \icmlsetsymbol{equal}{*}
 
@@ -51,7 +51,7 @@
 \icmlaffiliation{anon}{Anonymous Institution}
 \icmlcorrespondingauthor{Anonymous Author}{anon@example.com}
 
-\icmlkeywords{Generative Recommendation, Adaptive Compute, Beam Pruning, Mixture-of-Experts, Batch-Invariant Inference, Triton}
+\icmlkeywords{Generative Recommendation, Mixture-of-Experts, Causal Attribution, Adaptive Compute, Batch-Invariant Inference, Triton}
 
 \vskip 0.3in
 ]
@@ -59,207 +59,261 @@
 \printAffiliationsAndNotice{}
 
 \begin{abstract}
-Generative recommenders retrieve a Top-$K$ item slate via autoregressive beam search over discrete Semantic IDs (SIDs), spending up to 75\% of serving latency on multi-branch decoding steps. Existing dynamic sparsity methods allocate compute using token-local signals such as activation magnitudes or router weights. Across Dense (\textsc{Qwen3-1.7B}, end-to-end \textsc{MiniOneRec Qwen2-1.5B}) and Mixture-of-Experts (\textsc{OLMoE-6.9B} and 3-/4-step MoEs) backbones on eight benchmarks, we show that compute value is governed by the \emph{final Top-$K$ ranking decision}, uncovering three structural phenomena. First, compute importance depends strongly on both the cutoff $K$ (swapping $K$ reverses expert allocation by up to $+10.8$\,pp) and the operation type (applying skip-loss predictors to branch pruning degrades NDCG@10 by 51\%). Second, keeping skipped branches alive induces \emph{false-positive outsider intrusion}: distorted logits on zero-incumbent branches push losers above the Top-$K$ cutoff, causing 45\%--56\% of Dense and 24\%--29\% of MoE errors; even skipping a single final layer injects 4$\times$--89$\times$ more intruders than rescued winners. We prove that full-layer \emph{branch elimination} eliminates intrusion identically, enforces exact additivity and exact intra-Top-$K$ order preservation, and needs only a \emph{single full decode} for offline supervision (7$\times$ faster than counterfactual caching). Third, while per-branch thresholds remove the 61--390 swaps from batch-pooled budgeting, variable-shape cuBLAS BF16 split-$K$ drift in Dense \texttt{down\_proj} and MoE routers still causes 276--1,588 physical swaps and collapses exact-order match to 7\%--68\%. Pairing zero-copy Triton ragged attention with a 20-line fixed-$K$ batch-invariant Triton GEMM achieves bit-exact batch-size invariance (0/3,008 swaps under adversarial batching), delivering +17.3\%--29.0\% A100 P95 speedup at strict display fidelity ($\ge 99.5\%$ overlap, $\ge 95\%$ exact order)---versus $-2.1\%$ to $+2.9\%$ for late-layer skipping---plus +23.9\%--34.8\% for candidate generation and +7.6\%--14.0\% on end-to-end 5-step \textsc{MiniOneRec} with zero NDCG@10 loss.
+Generative recommenders retrieve a Top-$K$ slate via constrained beam search over Semantic IDs (SIDs), spending up to 75\% of serving latency on multi-branch decoding. Sparse Mixture-of-Experts (MoE) backbones promise sub-linear compute, yet existing adaptive inference relies on token-local proxies---router gates or layer-output norms---ignoring how internal experts and branches affect the \emph{final Top-$K$ ranking}. Across frozen and end-to-end router-trained 6.9B MoEs (\textsc{OLMoE-6.9B-Rec}), 8-expert MoEs, and Dense backbones (\textsc{Qwen3-1.7B}, 5-step \textsc{MiniOneRec Qwen2-1.5B}) on eight benchmarks, we uncover three laws. \textbf{First}, end-to-end training spontaneously forms a 16-layer \emph{Ranking Funnel}---wide, user-diverse early layers (44--49/64 experts/user) collapsing into concentrated late layers (6.5--9.4 effective experts)---yet user-specific sets still beat static global experts by 23--62\,pp exact Top-10 order. \textbf{Second}, native routers and post-expert layer-output norms (\textsc{CASE}-style) diverge from true Top-$K$ causal impact ($\rho=0.21$--$0.61$ vs.\ $0.72$--$0.96$ for the readout-subspace Jacobian $|\nabla_x s \cdot \Delta h_e|$): lower-gate slots beat the top-1 slot on 38\%--68\% of Top-10 branches, and optimal experts swap with $K$. Our pre-expert \textsc{CausalJudge} (1.05\% of expert weights, zero extra expert FLOPs) beats even the post-expert \textsc{CASE} norm oracle across all five MoE benchmarks by +2.9--11.4\,pp exact order. \textbf{Third}, A100 MoE serving splits into a \emph{Two-Regime Roofline}: at $BS=1$--$16$ (HBM expert-weight bound), zero-sync CUDA-Graph expert capping yields +14.4\%--34.9\% speedup (+13.9\%--22.1\% on end-to-end \textsc{OLMoE-6.9B-Rec}, zero branches cut, zero NDCG@10 loss), beating branch elimination by $4.5\times$; at $BS=32$--$64$ (compute bound), skipping fails via $4\times$--$89\times$ outsider intrusion, while batch-invariant ragged branch elimination (fixing a cuBLAS BF16 split-$K$ trap from 276--1,588 swaps to 0/3,008) achieves +17.3\%--29.0\% display speedup (+37.7\% unified) and +7.6\%--14.0\% on 5-step \textsc{MiniOneRec}.
 \end{abstract}
 
 \section{Introduction}
 \label{sec:intro}
 
-Autoregressive generative recommendation~\citep{rajput2023tiger,onerec2025v2,kong2025minionerec} represents each catalog item as a short sequence of discrete Semantic IDs (SIDs) and decodes a Top-$K$ recommendation slate with constrained beam search of width $B$ (e.g., $B=32$). Unlike single-sequence language generation, generative recommendation executes $B$ parallel candidate branches per user at every SID decoding step, making multi-branch decoding the dominant serving bottleneck: on an A100 GPU at batch size 64, Steps 2 and 3 account for 73\%--75\% of total end-to-end latency on both \textsc{Qwen3-1.7B} and \textsc{OLMoE-6.9B}.
+Autoregressive generative recommendation~\citep{rajput2023tiger,onerec2025v2,kong2025minionerec} encodes each catalog item as a short sequence of discrete Semantic IDs (SIDs) and decodes a Top-$K$ recommendation slate via constrained beam search of width $B$ (e.g., $B=32$). Executing $B$ parallel candidate branches per user turns multi-branch decoding into the dominant serving bottleneck: on an A100 GPU, Steps 2 and 3 consume 73\%--75\% of total decoding latency on both Dense (\textsc{Qwen3-1.7B}) and Mixture-of-Experts (\textsc{OLMoE-6.9B}) backbones.
 
-A natural approach is input-adaptive compute allocation---skipping feed-forward channels, transformer layers, or routed MoE experts on less important branches~\citep{liu2023dejavu,song2024turbosparse,elhoushi2024layerskip,chen2021skiprec}. Yet standard dynamic sparsity targets token-local proxies: activation magnitudes, routing weights, or hidden-state distortion. In generative recommendation, however, an action only harms the user if it changes the \emph{final Top-$K$ item list} $T_K$. A prefix that ranks first by a wide margin may remain first even with reduced FFN compute, yet pruning that same prefix completely destroys the top recommendation. Conversely, a branch that contributes zero items to the full-model Top-$K$ seems unimportant---until skipping its FFN inflates a loser's logit above the $K$-th threshold and displaces a genuine winner.
+Sparse MoE architectures are rapidly becoming the backbone of industrial generative recommenders~\citep{onerec2025v2}. Yet efficient MoE serving confronts three unresolved questions about what happens \emph{inside} the model during Top-$K$ beam search: \textbf{(Q1) User diversity vs.\ shared ranking experts:} do different users rely on distinct internal experts, or does ranking collapse onto a few static global experts (making static pruning~\citep{zheng2025prunerec} sufficient)? \textbf{(Q2) Router and output norm vs.\ causal Top-$K$:} do native MoE routers---or layer-output norm estimators such as \textsc{CASE}~\citep{zong2027case}---identify the experts that actually preserve the final Top-$K$ slate? \textbf{(Q3) Hardware roofline across batch sizes:} how does the optimal lever shift from low-latency ($BS=1$--$16$) to high-throughput ($BS=32$--$64$) batch-invariant GPU serving?
 
-We conduct a systematic theoretical, mechanistic, and systems investigation of decision-aligned adaptive compute for generative recommendation (\textsc{TopKAdaptGR}), spanning Dense and MoE architectures across eight datasets (Amazon Baby, Sports, Office, Industrial, Video Games; MovieLens-1M/20M; MIND-50K) and culminating in a batch-invariant ragged execution engine physically benchmarked with CUDA Graphs on A100 GPUs. Our work makes four contributions:
+We answer all three questions theoretically, mechanistically, and with physical CUDA-Graph A100 benchmarks across frozen \textsc{OLMoE-6.9B}, end-to-end router-trained \textsc{OLMoE-6.9B-Rec} (1.28B trainable parameters on real RQ-VAE SIDs matching \textsc{MiniOneRec} SOTA), 8-expert end-to-end MoEs, \textsc{Qwen3-1.7B}, and 5-step \textsc{MiniOneRec} (\textsc{Qwen2-1.5B}) spanning eight datasets. Our contributions are:
 
-\begin{enumerate}
-    \setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
-    \item \textbf{Decision-level theory of Top-$K$ adaptive compute (Section~\ref{sec:theory}).} We formulate branch compute allocation via counterfactual Top-$K$ substitution loss, prove a rank-weighted cut-set identity and a moving-threshold sandwich bound, and establish the \emph{Elimination Dominance and Order-Preservation Theorem}: full-layer branch elimination eliminates false-positive entrants identically, makes Top-$K$ loss strictly additive across branches, guarantees zero intra-Top-$K$ rank swaps whenever no incumbent is dropped (\texttt{same\_set} $\Leftrightarrow$ \texttt{same\_order}), and admits closed-form Bayes-optimal one-decode supervision targets.
-    \item \textbf{Mechanistic diagnosis of why partial-compute skipping fails (Section~\ref{sec:mechanism}).} Across 1.15M single-branch counterfactual replays, we show that 45\%--56\% of Dense and 24\%--29\% of MoE Top-10 losses under late-layer skipping originate from \emph{zero-incumbent outsider branches} whose distorted logits intrude above the Top-$K$ cutoff. Sweeping skip depth $L$ down to a single final layer ($L=1$) reveals that skipping injects 4$\times$--89$\times$ more false-positive intruders than rescued incumbents; optimal score damping $\delta^*$ collapses to effective pruning ($\delta^* \to \infty$) on all 6/6 models. We also contrast the dramatic $K$-swap crossover of skipping ($+8.1$--$10.8$\,pp) against the nested $K$-monotonicity of elimination.
-    \item \textbf{Request-independent, batch-size-invariant ragged branch elimination (Section~\ref{sec:method}).} We train lightweight multi-$K$ elimination predictors from a \emph{single full decode} (7$\times$ faster offline calibration than counterfactual caching) and execute variable per-request beam widths using zero-copy Triton flat-packed attention. Crucially, we uncover a hidden systems trap: even logically request-independent ragged pruning suffers 276--1,588 physical user swaps and drops exact-order match to 7\%--68\% due to cuBLAS BF16 split-$K$ drift in Dense \texttt{down\_proj} and MoE router \texttt{gate} projections. Replacing only those non-invariant GEMMs with a 20-line fixed-$K$ batch-invariant Triton kernel restores bit-exact invariance (\texttt{diff} $= 0$) and \textbf{0/3,008} physical swaps under adversarial difficulty-clustered batching.
-    \item \textbf{Comprehensive physical A100 validation (Section~\ref{sec:experiments}).} Under strict pre-registered, SHA-256-frozen validation budgets, all 54/54 physical GPU configurations pass their targets with 0/3,008 stress swaps. At strict display fidelity ($\ge 99.5\%$ overlap, $\ge 95\%$ exact 10-for-10 order, 100\% Top-1 match), elimination achieves \textbf{+25.4\%--29.0\%} (Dense) and \textbf{+17.3\%--20.2\%} (MoE) real A100 P95 speedup---turning late-layer skipping's $-2.1\%$ to $+2.9\%$ into up to 8.5$\times$ larger gains---and \textbf{+23.9\%--34.8\%} for candidate generation ($\ge 98\%$ overlap), with +13.6\%--18.8\% queueing P95 reduction at 95\% load and verified gains on end-to-end 5-step \textsc{MiniOneRec} models (+7.6\%--10.5\% display, +11.1\%--14.0\% pool at zero NDCG@10 loss).
-\end{enumerate}
+\begin{itemize}
+    \setlength{\itemsep}{0.5pt}\setlength{\parskip}{0pt}\setlength{\topsep}{2pt}
+    \item \textbf{MoE anatomy \& causal theory (Sections~\ref{sec:theory}--\ref{sec:anatomy}).} We formalize readout-subspace causal attribution (Prop.~\ref{prop:jac}) alongside a moving-threshold sandwich bound and Elimination Dominance (Thms.~\ref{thm:sandwich}--\ref{thm:elim}). Empirically, end-to-end \textsc{OLMoE-6.9B-Rec} spontaneously forms a 16-layer \emph{Ranking Funnel} (wide early layers collapsing into concentrated late layers), yet user-specific sets still beat static global experts by 23--62\,pp. Across every layer (frozen and end-to-end), routers and layer norms trail causal Top-$K$ impact ($\rho=0.21$--$0.61$ vs.\ $0.72$--$0.96$ for the readout Jacobian).
+    \item \textbf{Pre-expert \textsc{CausalJudge} (Section~\ref{sec:method_judge}).} Using only pre-MLP hidden states and an SVD-initialized rank-16 surrogate (1.05\% of expert weights, zero extra expert FLOPs), \textsc{CausalJudge} beats routers, static global sets, and the \emph{post-expert} \textsc{CASE} norm oracle across all 5 MoE benchmarks by \textbf{+2.9--11.4\,pp} exact order (+6.9--7.2\,pp at within-token $k=6/8$).
+    \item \textbf{Two-Regime Roofline \& Batch-Invariant Engine (Sections~\ref{sec:method_sys}--\ref{sec:experiments}).} We unify two Triton/CUDA-Graph engines: (i) in the \emph{HBM weight-bandwidth regime} ($BS=1$--$16$), zero-sync active-expert capping (\texttt{project\_expert\_cap}) achieves \textbf{+14.4\%--34.9\%} on \textsc{OLMoE-6.9B} ($4.5\times$ branch elimination at $BS=4$) and \textbf{+13.9\%--22.1\%} on end-to-end \textsc{OLMoE-6.9B-Rec} (zero branches cut, zero NDCG@10 loss); (ii) in the \emph{compute regime} ($BS=32$--$64$), where skipping fails via 4$\times$--89$\times$ outsider intrusion, zero-copy ragged elimination plus a 20-line fixed-$K$ Triton GEMM (\texttt{bi\_linear}) fixes cuBLAS BF16 split-$K$ drift (276--1,588 swaps $\to$ \textbf{0/3,008}), achieving \textbf{+17.3\%--29.0\%} display (+37.7\% unified), \textbf{+23.9\%--34.8\%} pool, and \textbf{+7.6\%--14.0\%} on 5-step \textsc{MiniOneRec}.
+\end{itemize}
 
-\section{Problem Formulation and Theory}
+\section{Decision-Level Theory of Top-K Compute}
 \label{sec:theory}
 
-\subsection{Autoregressive SID Beam Search}
-Let each item $i \in \mathcal{I}$ be encoded as an $M$-token SID sequence $(c_1(i), \dots, c_M(i))$ (with $M=3$ or $M=4$, optionally followed by fixed termination tokens $\texttt{\textbackslash n}$ and $\texttt{EOS}$). Given user history $u$, the model runs prefill and generates $B$ prefixes at Step 1, then expands a beam of width $B$ at each subsequent step $t \in \{2,\dots,M\}$. Under standard full-vocabulary log-softmax before catalog prefix masking, the cumulative score of any legal child $c$ extending prefix $b$ with parent score $s_b$ decomposes as:
+\subsection{Autoregressive SID Beam Search and Fidelity}
+Each catalog item $i \in \mathcal{I}$ is represented as an $M$-token SID $(c_1(i), \dots, c_M(i))$ (optionally terminated by \texttt{\textbackslash n} and \texttt{EOS}). Given user history $u$, the decoder runs prefill and expands a beam of width $B$ per step $t \in \{2,\dots,M\}$. Under standard full-vocabulary log-softmax before catalog prefix masking, the cumulative score of legal child $c \in \mathcal{V}_b$ extending prefix $b$ with parent score $s_b$ decomposes as:
 \begin{equation}
 \label{eq:score_decomp}
 \mathrm{score}(b, c) = s_b + \log M_b + \log P(c \mid \mathcal{V}_b),
 \end{equation}
-where $\mathcal{V}_b$ is the set of catalog-valid continuations of prefix $b$ and $M_b = \sum_{c' \in \mathcal{V}_b} P(c' \mid u, b) \le 1$ is the legal probability mass. Critically, $\log M_b$ applies a uniform shift to all siblings under $b$; thus even prefixes with a single legal child ($|\mathcal{V}_b|=1$, 53.4\% of branches in \textsc{MiniOneRec} Office) alter cross-branch rankings whenever $\log M_b$ shifts.
+where $M_b = \sum_{c' \in \mathcal{V}_b} P(c' \mid u, b) \le 1$ is the legal mass. Even branches with a single legal child ($|\mathcal{V}_b|=1$, 53.4\% in \textsc{MiniOneRec} Office) alter cross-branch rankings whenever $\log M_b$ shifts.
 
-Let $T = (i_1, \dots, i_K)$ denote the ordered Top-$K$ item list produced by full-compute beam search with deterministic tie-breaking, and $T'$ the list produced after applying compute-saving actions $\mathbf{a} = (a_1, \dots, a_B)$ across branches. We measure fidelity via Top-$K$ set overlap $1 - L_K / K$ where $L_K = K - |T_K \cap T'_K|$, exact-set match $\1[L_K=0]$, exact 1-to-$K$ order match $\1[T = T']$, and Top-1 match $\1[i_1 = i'_1]$, alongside downstream ground-truth HR@10 and NDCG@10.
+Let $T = (i_1, \dots, i_K)$ denote the ordered Top-$K$ list under full compute with deterministic tie-breaking, and $T'$ the list after an adaptive-compute intervention. We evaluate Top-$K$ overlap $1 - L_K / K$ where $L_K = K - |T_K \cap T'_K|$, exact 1-to-$K$ order match $\1[T = T']$, Top-1 match $\1[i_1 = i'_1]$, and ground-truth HR@10 / NDCG@10.
 
-\subsection{Decision-Level Ranking Losses and Bounds}
-Protecting only the Top-$K$ set can still permit severe intra-slate inversions. The following identity connects multi-cutoff set preservation to rank displacement.
+\subsection{Why Router Gates and Layer-Output Norms Diverge from Causal Top-K Impact}
+Consider an MoE layer $\ell$ with $E$ experts ($E=64$, top-$k$ routing with $k=8$). For branch $b$ with post-attention residual state $x_b \in \mathbb{R}^d$ and pre-MLP normalized input $u_b = \mathrm{RMSNorm}(x_b)$, the router selects $k$ experts $(e_{b,1}, \dots, e_{b,k})$ with gates $w_{b,r}$, producing update $\Delta h_{b,r} = w_{b,r} f_{e_{b,r}}(u_b)$ and post-MLP state $x'_b = x_b + \sum_{r=1}^k \Delta h_{b,r}$. Let $s_{\text{best}}(x'_b) = \max_{c \in \mathcal{V}_b} \mathrm{score}(b, c; x'_b)$ be branch $b$'s best continuation score and $\theta_K$ be the $K$-th full-model item score.
 
-\begin{proposition}[Rank-Weighted Cut-Set Identity]
-\label{prop:cutset}
-For any two rankings with item ranks $r_i, r'_i$ truncated at $K+1$ and top-$j$ prefixes $T_j, T'_j$, any nonnegative weights $w_1, \dots, w_K \ge 0$ satisfy
+\begin{proposition}[First-Order Readout-Subspace Attribution]
+\label{prop:jac}
+Dropping routed slot $r$ (expert $e = e_{b,r}$) on branch $b$ at layer $\ell$ perturbs branch $b$'s best candidate score to first order by
 \begin{equation}
-\sum_{j=1}^{K} w_j |T_j \triangle T'_j| = \sum_{i \in \mathcal{I}} \left| \sum_{j < r_i} w_j - \sum_{j < r'_i} w_j \right|.
+\label{eq:jac_decomp}
+\begin{aligned}
+|\Delta s_{b,r}| &\approx \bigl|\nabla_{x'_b} s_{\text{best}}^\top \Delta h_{b,r}\bigr| \\
+&= \underbrace{w_{b,r}}_{\text{router}} \cdot \underbrace{\|f_e(u_b)\|_2}_{\text{expert norm}} \cdot \underbrace{\|\nabla_{x'_b} s_{\text{best}}\|_2}_{\text{sensitivity}} \\
+&\quad \cdot \underbrace{\bigl|\cos(\nabla_{x'_b} s_{\text{best}},\, f_e(u_b))\bigr|}_{\text{readout-subspace alignment}}.
+\end{aligned}
 \end{equation}
+Moreover, dropping $e$ can flip membership across the Top-$K$ boundary $\theta_K$ only if $|\Delta s_{b,r}|$ is comparable to the boundary margin $|s_{\text{best}}(x'_b) - \theta_K|$.
 \end{proposition}
 
-Setting $w_K = 1$ yields $2 L_K$, while $w_j \equiv 1$ yields total truncated rank displacement. When actions alter branch scores simultaneously, the $K$-th score threshold itself moves.
+All proofs appear in Appendix~\ref{app:proofs}. Equation~\eqref{eq:jac_decomp} pinpoints the exact blind spot of prior MoE pruning: native routers inspect only $w_{b,r}$, and contribution-aware norm methods like \textsc{CASE}~\citep{zong2027case} estimate only the isotropic layer-output norm $\|\Delta h_{b,r}\|_2 = w_{b,r}\|f_e(u_b)\|_2$. Both ignore the high-dimensional directional projection $|\cos(\nabla_{x'_b} s_{\text{best}}, f_e(u_b))|$ onto the \emph{readout subspace} spanned by legal SID logits, as well as whether branch $b$ sits near the Top-$K$ decision boundary $\theta_K$.
+
+\subsection{Boundary Perturbations and Elimination Dominance}
+When interventions act simultaneously across branches (such as skipping late layers on low-priority branches in large-batch serving), the $K$-th score threshold itself moves.
 
 \begin{theorem}[Moving-Threshold Sandwich Bound]
 \label{thm:sandwich}
-Fix any score cutoff $t$ (with consistent deterministic tie-breaking). Let $m$ be the number of full-model items exceeding $t$, $A$ the number of those items that drop below $t$ after intervention, and $B$ the number of non-exceeding items that rise above $t$. Then the true Top-$K$ substitution loss $L_K = K - |T_K \cap T'_K|$ satisfies
+Fix any score cutoff $t$ (with shared deterministic tie-breaking). Let $m$ be the number of full-model items exceeding $t$, $A$ the number of those items that drop below $t$ after intervention, and $B$ the number of non-exceeding items that rise above $t$. Then
 \begin{equation}
 \label{eq:sandwich}
 \begin{aligned}
-L_K &\ge \max\bigl(0,\, \min(A, B) - |m - K|\bigr), \\
-L_K &\le \min\bigl(K,\, \max(A, B) + |m - K|\bigr).
+L_K &\ge \max\bigl(0,\min(A, B) - |m-K|\bigr), \\
+L_K &\le \min\bigl(K,\max(A, B) + |m-K|\bigr).
 \end{aligned}
 \end{equation}
 \end{theorem}
 
-All proofs are deferred to Appendix~\ref{app:proofs}. Theorem~\ref{thm:sandwich} exposes the fundamental asymmetry between \emph{partial-compute skipping} and \emph{branch elimination}. Under skipping, $B > 0$ (outsider items rise above $t$ due to distorted logits), so even branches with zero full-model winners ($A_b = 0$) drive $L_K > 0$ through $B_b > 0$.
+Theorem~\ref{thm:sandwich} exposes a sharp asymmetry when saving compute on entire branches. Skipping layers while keeping a branch alive induces $B > 0$ (\emph{false-positive outsider intrusion}): distorted logits push zero-incumbent losers above $t$. In contrast, full-layer \emph{branch elimination} assigns pruned branches $b \in P$ score $-\infty$ and executes zero layers on them. Let $C_b$ be the catalog items under branch $b$ and $N_b(K) = |T_K \cap C_b|$ its incumbent count.
 
-\subsection{Elimination Dominance and Order Preservation}
-Consider now final-step \emph{branch elimination}: a pruned branch $b \in P \subseteq \{1,\dots,B\}$ is assigned score $-\infty$ and executes zero layers, while surviving branches $b \notin P$ execute full compute. Let $C_b$ be the catalog items descending from branch $b$ and $N_b(K) = |T_K \cap C_b|$ its full-model Top-$K$ incumbent count.
-
-\begin{theorem}[Elimination Additivity, Exact Order Preservation, and Dominance]
+\begin{theorem}[Elimination Additivity, Exact Order, and Dominance]
 \label{thm:elim}
-Suppose at the final decoding step a subset $P$ of branches is eliminated while $\sum_{b \notin P} |C_b| \ge K$ and surviving branches retain exact full-model scores and tie order. Then:
+Suppose at the final step a subset $P$ of branches is eliminated with $\sum_{b \notin P} |C_b| \ge K$ while surviving branches retain exact full-model scores and tie order. Then:
 \begin{enumerate}
-    \setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}
-    \item \textbf{Zero Intrusion \& Exact Additivity:} False-positive entrants vanish identically ($B \equiv 0$) and the Top-$K$ set loss is strictly additive with zero multi-branch interaction:
-    \begin{equation}
-    L_K(P) = \sum_{b \in P} N_b(K).
-    \end{equation}
-    \item \textbf{Exact Order Preservation:} Whenever $L_K(P) = 0$ (no Top-$K$ incumbent is eliminated), the ordered list is preserved identically: $\1[T = T'] = \1[L_K(P) = 0]$ (zero intra-Top-$K$ rank swaps).
-    \item \textbf{Bayes-Optimal One-Decode Predictors:} For fixed budget $m$, retaining the $m$ branches with highest $\E[N_b(K) \mid x]$ maximizes expected Top-$K$ overlap $\E[|T_K \cap T'_K|]$ without assuming branch independence; under conditional independence of miss events, retaining branches with highest $p_b(K) = \Prob(N_b(K) \ge 1 \mid x)$ (or smallest $\log(1 - p_b(K))$) maximizes exact-order probability $\Prob(T = T')$. Both targets require only \textbf{one full decode} per calibration user.
-    \item \textbf{Elimination Dominance:} Replacing elimination of a low-risk branch $b$ with partial-compute skipping changes expected Top-$K$ loss by $\E[\Intr(b)] - \E[\Surv(b)]$, where $\Surv(b)$ counts incumbents of $b$ surviving the skip and $\Intr(b)$ counts outsiders of $b$ intruding above the $K$-th score $\theta$. Elimination strictly dominates skipping on both quality and compute whenever $\E[\Intr(b)] > \E[\Surv(b)]$.
+    \setlength{\itemsep}{1.2pt}\setlength{\parskip}{0pt}
+    \item \textbf{Zero Intrusion \& Additivity:} $B \equiv 0$ and $L_K(P) = \sum_{b \in P} N_b(K)$.
+    \item \textbf{Exact Order Preservation:} $\1[T = T'] = \1[L_K(P) = 0]$ (zero intra-Top-$K$ rank swaps whenever no incumbent is dropped).
+    \item \textbf{Bayes-Optimal One-Decode Predictors:} Retaining the $m$ branches with highest $\E[N_b(K)\mid x]$ maximizes expected overlap without branch independence; under conditional independence of miss events, highest $p_b(K) = \Prob(N_b(K)\ge 1 \mid x)$ maximizes $\Prob(T=T')$. Both targets require only \textbf{one full decode} per calibration user.
+    \item \textbf{Elimination Dominance:} Replacing elimination of branch $b$ with partial-compute skipping changes expected Top-$K$ loss by $\E[\Intr(b)] - \E[\Surv(b)]$, where $\Surv(b)$ counts surviving incumbents and $\Intr(b)$ counts intruding outsiders. Elimination strictly dominates skipping on both quality and compute whenever $\E[\Intr(b)] > \E[\Surv(b)]$.
 \end{enumerate}
 \end{theorem}
 
-Finally, when zero-error determinism is required at a late step (e.g., before \texttt{EOS} or final SID), a simple branch-and-bound certificate applies:
-
+Finally, when zero-error determinism is desired before a terminal step, a branch-and-bound certificate applies:
 \begin{proposition}[Exact Prefix Certificate]
 \label{prop:cert}
-Because future log-probabilities are non-positive, parent score $s_b$ upper-bounds every descendant of $b$. If an initial full subset yields $K$-th score $t_K$, every remaining branch with $s_b < t_K$ is provably unable to enter $T_K$ or alter its order.
+Because continuation log-probabilities are non-positive, $s_b$ upper-bounds every descendant of $b$. If an initial full subset yields $K$-th score $t_K$, every branch with $s_b < t_K$ is provably unable to enter $T_K$ or alter its order.
 \end{proposition}
 
-\section{Why Partial-Compute Skipping Fails in Deep Generative Recommenders}
-\label{sec:mechanism}
-
-Before designing our system, we establish empirically why skipping FFNs or experts while keeping branches alive hits a fundamental quality-and-speed wall in deep generative recommenders.
+\section{Inside MoE Generative Recommenders}
+\label{sec:anatomy}
 
 \begin{figure*}[t]
 \centering
-\includegraphics[width=0.92\textwidth]{figures/fig1_mechanism.pdf}
-\vskip -0.10in
-\caption{\textbf{Mechanistic proof of Elimination Dominance.} (a) On Sports ($n=1,024$, 16/32 branches kept), skipping even $L=1$ final layer degrades exact-order match vs.\ full elimination (stars). (b) Across every depth $L$, false-positive intruders (red) exceed rescued incumbents (teal) by 4$\times$--356$\times$; elimination sets intrusion to $0.00$. (c) Measured A100 offline calibration wall-clock per 4,096 fit users: one-decode supervision is 6.9$\times$--7.6$\times$ faster than counterfactual caching.}
-\label{fig:mechanism}
-\vskip -0.10in
+\includegraphics[width=0.95\textwidth]{figures/fig1_moe_anatomy.pdf}
+\vskip -0.11in
+\caption{\textbf{Model-internal anatomy of 6.9B MoE generative recommenders.} (a) Effective active experts $\exp(H)$ across all 16 layers ($E=64, k=8$): end-to-end router training (\textsc{OLMoE-6.9B-Rec}, Office \& Industrial) spontaneously forms a \emph{Ranking Funnel}---wide, user-diverse early layers ($L_0$--$L_2$) collapsing into concentrated late layers ($L_8$--$L_{15}$). (b) Within-token 8-slot Spearman $\rho$ vs.\ exact causal slot impact across frozen \textsc{OLMoE} layers ($L_0$--$L_{15}$) and end-to-end \textsc{OLMoE-6.9B-Rec} ($L_{15}$): both router gates and \textsc{CASE} output norms trail the readout-subspace Jacobian. (c) Held-out exact-order match across all 5 MoE benchmarks: pre-expert \textsc{CausalJudge} beats static global experts, user routers, and the post-expert \textsc{CASE} norm oracle on every benchmark.}
+\label{fig:anatomy}
+\vskip -0.08in
 \end{figure*}
 
-\subsection{Cutoff Dependence and Operation Mismatch}
-\textbf{$K$-swap crossover under skipping.} On frozen \textsc{OLMoE-6.9B} (16 layers, 64-choose-8 routing, half budget = 128 expert calls/layer on the last 8 layers), changing only the protected cutoff $K$ in a risk-table allocator reverses strategy rankings across domains (Table~\ref{tab:kswap}): on Video Games, protecting $K=10$ achieves 98.15\% Top-10 overlap but drops to 86.17\% on Top-20; shifting protection to $K=20$ raises Top-20 overlap by \textbf{+8.06\,pp} (to 94.22\%) while dropping Top-10 to 93.08\% (+8.90\,pp on Industrial, +10.84\,pp on Office; same crossover holds on 5-domain 2-layer MoEs up to +8.92\,pp). Static token/expert importance cannot explain this reversal.
+To test whether our discoveries hold not only on pretrained backbones with adapted SID heads but also when \emph{all MoE routers are trained end-to-end for generative recommendation}, we fine-tune \textsc{OLMoE-1B-7B-0924-Instruct}~\citep{muennighoff2025olmoe} (6.92B parameters, 16 layers, 64-choose-8 routing) end-to-end on real RQ-VAE SIDs from Amazon Office and Industrial (\textsc{MiniOneRec} catalogs), unfreezing \textbf{all 16 MoE routers}, all 16 attention blocks, layers $L_{14}$--$L_{15}$ experts, and expanded SID embeddings/output head (1,284M trainable parameters, 3 epochs, best checkpoint selected on validation). The resulting \textsc{OLMoE-6.9B-Rec} models match \textsc{MiniOneRec} \textsc{Qwen2-1.5B} SOTA test accuracy ($n=1,024$): \textbf{HR@10 $= 0.15820$, NDCG@10 $= 0.11475$} on Office and \textbf{HR@10 $= 0.15527$, NDCG@10 $= 0.11719$} on Industrial. We also probe frozen \textsc{OLMoE-6.9B} across Baby, Sports, and MovieLens-1M and end-to-end 8-expert MoEs across Office, Industrial, and Games.
 
-\textbf{Operation mismatch.} Compute value also depends on the \emph{operation}. On \textsc{MiniOneRec} Industrial (3-step, keeping 16/32 branches), using a predictor trained for FFN-halving loss to perform branch elimination preserves 96.52\% overlap yet collapses SID NDCG@10 by \textbf{51\%} (from $0.11312$ to $0.05558$; $0.07330 \to 0.05293$ even after removing colliding SIDs), because confident top-1 branches have low halving loss yet catastrophic pruning loss. Conversely, using an incumbent-count predictor to drive late-FFN skipping on \textsc{Qwen3-1.7B} Baby ($k=16$) collapses exact-order match to 7.61\% versus \textbf{95.81\%} when paired with its matched action (elimination).
+\subsection{User Diversity vs.\ the End-to-End Ranking Funnel}
+Figure~\ref{fig:anatomy}(a) reveals a sharp structural contrast. \textbf{Frozen \textsc{OLMoE-6.9B}} exhibits a U-shaped profile: early layers activate 46--53 unique experts/user ($\exp(H)=37$--$48$), middle layers narrow slightly ($L_7$: 28.4 unique/user, $\exp(H)=18.5$), and final layers re-expand ($L_{15}$: 37.2, $\exp(H)=27.0$). In contrast, \textbf{end-to-end \textsc{OLMoE-6.9B-Rec}} spontaneously learns a \textbf{Ranking Funnel}: early layers ($L_0$--$L_2$) preserve high user diversity (43.7--49.4 unique/user, $\exp(H)=27.8$--$36.4$, cross-user cosine $0.60$--$0.85$), while middle-to-late ranking layers collapse sharply ($L_8$: $\exp(H)=6.5$--$7.1$, top-16 cover 99.8\%--100\%; $L_{14}$: $8.3$--$9.2$; $L_{15}$: $8.1$--$9.4$, 20.2--23.4 unique/user; with a brief re-expansion at $L_{13}$ on Industrial to 43.6).
 
-\textbf{Intermediate beam overlap misleads.} In multi-step decoding (\textsc{OLMoE-6.9B}, Step 2 at $k=16$), 56.6\%--61.6\% of single-branch Step-2 interventions that alter the intermediate beam leave the final Top-10 completely unchanged. Training a Step-2 allocator to minimize intermediate beam loss underperforms final-Top-10 supervision by $-0.88$ to $-5.47$\,pp across Baby, Sports, and MovieLens-1M.
+\textbf{Yet user-specific experts still decisively beat static global experts.} Even inside the concentrated funnel, different users require different expert subsets. On frozen \textsc{OLMoE} ($L_{15}$, $m=32/64$ active experts), keeping the top-32 \emph{global} experts yields only \textbf{60.2\% / 49.6\% / 35.2\%} exact Top-10 order (Baby / Sports / ML1M), whereas user-specific router selection reaches 83.2\% / 73.4\% / 74.6\% and user-specific causal selection hits \textbf{96.5\% / 96.9\% / 94.1\%} (+33--62\,pp over global). On end-to-end \textsc{OLMoE-6.9B-Rec}, applying a frozen 16-layer display funnel (avg.\ 33.8--34.8/64 experts, zero branches cut) with static global experts drops exact order to \textbf{66.0\% (Office) / 56.1\% (Industrial)}, versus \textbf{98.3\% / 95.4\%} with user-specific selection (Table~\ref{tab:moe_showdown}). Even on compact end-to-end 8-expert MoEs (Office / Industrial / Games, keeping 4/8), user-specific causal sets achieve 96.4\%--97.8\% overlap vs.\ 86.1\%--89.2\% global (cross-user Top-2 causal Jaccard only $0.22$--$0.31$). Static model pruning~\citep{zheng2025prunerec} cannot capture this per-user heterogeneity.
+
+\subsection{Universal Router and Layer-Norm Mismatch}
+We next perform exact single-slot causal ablation across all 8 routed slots on every Top-10 branch ($>2,000$ tokens/domain), measuring each slot's continuous Top-20 boundary margin shift when dropped and correlating it within-token against (i) native router gate $w_{b,r}$, (ii) post-expert layer-output norm $\|\Delta h_{b,r}\|_2$ (the exact quantity \textsc{CASE}~\citep{zong2027case} approximates), and (iii) the readout-subspace Jacobian $|\nabla_{x'_b} s_{\text{best}}^\top \Delta h_{b,r}|$ from Proposition~\ref{prop:jac}.
+
+Figure~\ref{fig:anatomy}(b) confirms Proposition~\ref{prop:jac} across all layers and training regimes (full table in Appendix Table~\ref{tab:xray_full}). On \textbf{frozen \textsc{OLMoE} ($L_0$--$L_{15}$)}, within-token Spearman is only $\rho_{\text{router}} = 0.21$--$0.43$ and $\rho_{\text{norm}} = 0.26$--$0.47$, whereas $\rho_{\text{jac}}$ climbs to $0.64$--$0.76$ ($L_{13}$--$L_{14}$) and \textbf{$0.919$--$0.956$} ($L_{15}$); a lower-gate expert ($r \ge 1$) beats $r=0$ on \textbf{56.5\%--68.3\%} of Top-10 branches (bottom-4 slots on 35.9\%--55.1\%), and weight renormalization hurts further. On \textbf{end-to-end \textsc{OLMoE-6.9B-Rec}}, unfreezing all 16 routers raises $L_{15}$ $\rho_{\text{router}}$ to $0.590$ (Office) / $0.518$ (Industrial) and $\rho_{\text{norm}}$ to $0.611$ / $0.533$, yet the gap to $\rho_{\text{jac}}$ (\textbf{$0.751$ / $0.719$}) persists: lower-gate slots still beat $r=0$ on \textbf{39.7\% / 37.6\%} of Top-10 branches (bottom-4 on 19.2\% / 18.9\%). Finally, \textbf{individual-expert $K$-swap} on $L_{15}$ ($m=16/64$) exhibits strict diagonal dominance on all 3 domains (Table~\ref{tab:kswap}; cross-$K$ Top-8 Jaccard $0.31$--$0.37$ frozen, $0.55$--$0.68$ E2E), and \textbf{operation mismatch} is severe: applying an FFN-halving predictor to branch elimination on \textsc{MiniOneRec} Industrial cuts NDCG@10 by 51\% ($0.1131 \to 0.0556$) because confident top-1 branches have low halving loss yet catastrophic pruning loss.
 
 \begin{table}[t]
 \centering
-\caption{$K$-swap crossover on \textsc{OLMoE-6.9B} Video Games (128 expert calls/layer, skipping last 8 layers) vs.\ nested $K$-monotonicity under elimination (\textsc{Qwen3-1.7B} Sports, Step 3, $k=16$). Under skipping, shifting protection from $K=10$ to $K=20$ trades off Top-10 for Top-20; under elimination, $T_5 \subset T_{10} \subset T_{20}$ is nested.}
+\caption{\textbf{Individual-expert $K$-swap diagonal dominance} on \textsc{OLMoE-6.9B} Sports ($L_{15}$, keeping $m=16/64$ experts/user) vs.\ \textbf{branch-level skipping $K$-swap} on Video Games (last 8 layers, 128 calls/layer). Optimal experts change with the target cutoff $K$.}
 \label{tab:kswap}
-\vskip 0.06in
-\setlength{\tabcolsep}{3.5pt}
-\footnotesize
-\begin{tabular}{lccc|ccc}
+\vskip 0.04in
+\renewcommand{\arraystretch}{0.91}
+\setlength{\tabcolsep}{3.0pt}
+\scriptsize
+\begin{tabular}{lcccc|ccc}
 \toprule
-& \multicolumn{3}{c|}{\textsc{OLMoE} Skip (Games)} & \multicolumn{3}{c}{\textsc{Qwen3} Elim. (Sports)} \\
-Eval & Prot.\ 5 & Prot.\ 10 & Prot.\ 20 & Prot.\ 5 & Prot.\ 10 & Prot.\ 20 \\
+& \multicolumn{4}{c|}{Individual Experts ($L_{15}, m=16$)} & \multicolumn{3}{c}{Branch Skip (Games)} \\
+Eval & Prot.\ 1 & Prot.\ 5 & Prot.\ 10 & Prot.\ 20 & Prot.\ 5 & Prot.\ 10 & Prot.\ 20 \\
 \midrule
-@5  & \textbf{99.80} & 97.63 & 93.13 & \textbf{99.97} & \textbf{99.97} & \textbf{99.97} \\
-@10 & 94.15 & \textbf{98.15} & 93.08 & 99.62 & \textbf{99.72} & 99.70 \\
-@20 & 77.22 & 86.17 & \textbf{94.22} & 91.43 & 92.20 & \textbf{92.55} \\
+@1  & \textbf{100.0} & 94.53 & 94.92 & 93.36 & --- & --- & --- \\
+@5  & 91.41 & \textbf{98.98} & 95.16 & 93.83 & \textbf{99.80} & 97.63 & 93.13 \\
+@10 & 91.80 & 90.27 & \textbf{97.97} & 94.26 & 94.15 & \textbf{98.15} & 93.08 \\
+@20 & 92.36 & 93.28 & 93.14 & \textbf{96.88} & 77.22 & 86.17 & \textbf{94.22} \\
 \bottomrule
 \end{tabular}
 \vskip -0.08in
 \end{table}
 
-\subsection{False-Positive Outsider Intrusion and Layer-Depth Phase Transition}
+\subsection{Why Partial-Compute Branch Skipping Fails: Outsider Intrusion}
 \label{sec:outsider}
+While internal expert capping leaves all $B$ branches intact, reducing FLOPs at large batch sizes requires cutting compute across entire branches. Across 1.15M single-branch counterfactual replays on \textsc{Qwen3-1.7B} (skipping last 14/28 FFNs) and \textsc{OLMoE-6.9B} (skipping last 8/16 MoE layers), \textbf{45.0\%--56.0\%} of Dense and \textbf{24.1\%--29.2\%} of MoE Top-10 errors originate from \emph{zero-incumbent outsider branches} whose distorted logits intrude above $\theta_K$. Sweeping skip depth $L$ down to a single final layer ($L=1$, Figure~\ref{fig:roofline}b) reveals that skipping injects \textbf{4$\times$ (MoE) to 89$\times$ (Dense)} more false-positive intruders than rescued incumbents (0.418 vs.\ 0.104 on MoE; 2.089 vs.\ 0.023 on Dense), collapsing Dense exact order from 96.48\% (elimination) to 21.39\%. Tuning an additive penalty $\delta$ on skipped branches collapses to $\delta^* = \infty$ (exact elimination) on all 6/6 setups, empirically validating Theorem~\ref{thm:elim}(4).
 
-Across 1,155,072 single-branch counterfactual replays on \textsc{Qwen3-1.7B} Dense (skipping last 14/28 FFNs) and \textsc{OLMoE-6.9B} (skipping last 8/16 expert layers) over Baby, Sports, and MovieLens-1M ($n=3,008$ users/domain), we decompose every Top-10 substitution by whether the perturbed branch owned any full-model Top-10 incumbent. At Step 3, \textbf{45.0\%--56.0\%} of Dense losses and \textbf{24.1\%--29.2\%} of MoE losses arise from \emph{zero-incumbent outsider branches} (40.8\% / 16.9\% / 32.2\% even at Step 2 for Dense). Skipping FFN/expert layers shifts hidden-state norms and inflates outsider logits above $\theta$. Adding a two-sided cheap label $y_b = |T \cap C_b| + \sum_{i \in \tilde{C}_b \setminus T}\1[\tilde{s}_i > \theta]$ recovers $+1.46$--$1.75$\,pp on Dense and $+0.26$--$0.90$\,pp on MoE over incumbent-only skip supervision---confirming that skipping forces the system to spend expensive full-model compute merely to \emph{suppress losers}.
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.84\textwidth]{figures/fig2_two_regime_roofline.pdf}
+\vskip -0.11in
+\caption{\textbf{Two-Regime MoE Roofline and Elimination Dominance.} (a) Physical A100 CUDA-Graph P50 speedups on \textsc{OLMoE-6.9B} Sports (Step 3) across $BS \in \{1,4,8,16,32,64\}$: at $BS=1$--$16$ (HBM expert-weight bound), internal active-expert capping (\texttt{cap\_24}, +23.9\%--25.6\%) beats external branch elimination (\texttt{branch\_20}, +5.6\%--13.8\%) by up to $4.5\times$; at $BS=32$--$64$ (compute bound), branch elimination dominates (+31.1\%) and composes with internal $k=6/8$ pruning to reach \textbf{+37.7\%}. (b) Under branch-level skipping (Sports, $n=1,024$, 16/32 kept), false-positive intruders exceed rescued winners by $4\times$--$356\times$ even at $L=1$, whereas elimination sets intrusion to $0.00$.}
+\label{fig:roofline}
+\vskip -0.08in
+\end{figure*}
 
-\textbf{Layer-depth sweep ($L = 1$ to full depth).} Figure~\ref{fig:mechanism}(a--b) directly tests Theorem~\ref{thm:elim}(4) on Sports ($n=1,024$): keeping 16 branches at full compute and varying how many final layers $L$ are skipped on the other 16 branches. On \textsc{OLMoE-6.9B}, skipping even $L=1$ layer rescues $106/1,024 = 0.104$ incumbents/req but injects \textbf{0.418 false-positive intruders/req} (4$\times$ worse!), dropping exact-order match from 85.74\% (elimination, 0 layers) to 65.33\% (with 3.52\,pp intra-Top-10 rank swaps). At $L=8$, intruders reach 0.721/req vs.\ 0.027 rescued (26$\times$ worse). On \textsc{Qwen3-1.7B} Dense, skipping $L=1$ layer injects \textbf{2.089 intruders/req} vs.\ 0.023 rescued (89$\times$ worse!), collapsing exact-order match from \textbf{96.48\%} (elimination) to \textbf{21.39\%}.
-
-\textbf{Optimal score damping collapses to elimination.} Could subtracting a tuned penalty $\delta$ from skipped branches suppress intruders while rescuing winners? Across all 6 \texttt{(Dense/MoE) $\times$ (Baby/Sports/ML1M)} setups (tuning $\delta \in \{0, 0.5, 1, 1.5, 2, 3, 5, 10, \infty\}$ on validation), optimal damped skipping achieves the \emph{exact same} overlap and exact-order match as $\delta = \infty$ (exact elimination) to 4 decimal places on all 6/6 setups (e.g., Dense Sports 99.65\%/96.58\%, MoE Baby 98.49\%/86.54\%)---confirming that residual-only branches carry negligible rescue value in 16--28 layer models, unlike shallow 2-layer MoEs where 1-layer residual survival exceeded 90\%. Moreover, even when comparing each action under its \emph{own} optimal predictor at $k=16$ (Step 3), elimination outperforms late-FFN/expert skipping by $+55.0$ to $+77.7$\,pp exact-order match on Dense and $+13.6$ to $+20.9$\,pp on MoE while eliminating \emph{all} layers rather than only the second half's FFN.
-
-\section{Request-Independent, Batch-Invariant Ragged Branch Elimination}
+\section{Methods: Pre-Expert \textsc{CausalJudge} and Two-Regime Execution Engine}
 \label{sec:method}
 
-\subsection{One-Decode Multi-$K$ Predictor and Request-Independent Schedules}
-For each decoding step $t$, we train a lightweight 2-hidden-layer MLP (\textsc{PruneHead}, 64--48 SiLU units, $<0.05$\,ms overhead) taking only features available prior to step $t$: prefix SID embeddings, normalized beam rank, cumulative score $s_b$, score gaps to ranks $\{1, 5, 10, 20, 32\}$, and (for $t \ge 3$) $\log(1 + \text{branch degree})$. From a \textbf{single full decode} on calibration users (\texttt{fit}), we extract exact ancestor counts $N_b(K)$ for $K \in \{1, 5, 10, 20\}$ and train jointly with Poisson loss on $N_b(K)$ and binary cross-entropy on $\1[N_b(K) \ge 1]$. As measured on A100 (Figure~\ref{fig:mechanism}c), this reduces offline calibration wall-clock time per 4,096 users from 73.7\,s (Dense) / 68.1\,s (MoE) for counterfactual caching down to \textbf{9.7\,s / 9.9\,s} ($7.6\times$ / $6.9\times$ faster).
+\subsection{Pre-Expert Readout-Aligned \textsc{CausalJudge} and Data-Driven Funnels}
+\label{sec:method_judge}
+The exact readout Jacobian $|\nabla_{x'_b} s_{\text{best}}^\top \Delta h_{b,r}|$ requires running every routed expert first. To predict it \emph{before} executing any expert (zero extra expert FLOPs), \textbf{\textsc{CausalJudge}} combines two components: \textbf{(1) Free pre-MLP readout direction:} before layer $\ell$'s MoE MLP runs, we apply the linear SID head to $x_b$ to obtain $\widehat{g}_b = \nabla_{x_b} s_{\text{best}}(x_b) = W_{c^*} - \sum_{c \in \mathcal{V}_b} P(c \mid x_b) W_c \in \mathbb{R}^d$ (a tiny $[N, |\mathcal{V}|]$ projection). \textbf{(2) SVD-initialized low-rank expert surrogate:} each expert $e$ is approximated by a rank-$16$ projection $\widehat{f}_e(u_b) = V_e^\top (U_e u_b)$ initialized via truncated SVD of its weight composition. Projecting along $\widehat{g}_b$ feeds $\widehat{j}_{b,r} = w_{b,r}(\widehat{g}_b^\top V_e^\top)(U_e u_b)$, $\|U_e u_b\|_2$, $w_{b,r}$, SID prefix embeddings, and beam score margins into a 2-layer MLP predicting per-slot causal impact $\widehat{y}_{b,r}$.
 
-At serving time, we score branches with $\widehat{p}_b(10)$ (exact-order optimal per Theorem~\ref{thm:elim}) and enforce strict \textbf{request independence}---a user's kept branches never depend on other requests in the batch. We compare three request-independent schedules (all budgets/thresholds frozen on \texttt{tune} before touching \texttt{test}):
-\begin{itemize}
-    \setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}
-    \item \textbf{Fixed per-request quota (\texttt{quota}):} Retain the top-$m_t$ branches per request (rectangular $[BS, m_t]$ tensors, zero host synchronization, zero padding).
-    \item \textbf{Per-branch risk threshold (\texttt{threshold}):} Retain every branch with $\widehat{p}_b(10) > \tau_t$ (with a floor of $\ge 4$ branches/request to guarantee $\ge K$ catalog candidates). Easy users keep fewer branches; hard users keep more.
-    \item \textbf{Cumulative miss-risk threshold (\texttt{mass}):} Sort branches per request by ascending $\widehat{p}_b(10)$ and drop the lowest-risk prefix whose cumulative score stays below $\eta_t$.
-\end{itemize}
-In contrast, batch-pooled budgeting (\texttt{batch}) ranks all $BS \times B$ branches jointly across users: while fast, it caused 61--390/3,008 users to change their Top-10 when re-batched by difficulty, failing 4/6 domains under stress batching.
+\textbf{Offline 1-backward supervision and overhead.} On calibration users (\texttt{fit}), we collect exact Jacobian targets $|\nabla_{x'_b} s_{\text{best}}^\top \Delta h_{b,r}|$ via a \emph{single} backward pass per batch (no $64\times$ ablation loop) and train \textsc{CausalJudge} with a combined MSE + pairwise ranking loss. Each layer's \textsc{CausalJudge} uses only \textbf{4.24M parameters (8.47\,MB in BF16 = 1.05\%} of 64 experts' 805.3\,MB). Applied to the final two ranking layers ($L_{14}$--$L_{15}$), unoptimized FP32 CUDA-Graph latency is $0.22$--$0.49$\,ms/layer on A100 ($0.45$--$0.98$\,ms total).
 
-\subsection{Zero-Copy Triton Flat-Packed Ragged Attention}
-Executing variable per-request widths (\texttt{threshold} and \texttt{mass}) without per-request padding requires compacting surviving tokens across the batch into a flat 1D array of length $C$ (rounded up to multiples of $2 \cdot BS = 128$ tokens for CUDA Graph capture). All linear projections (QKV, output, MLP, MoE router, grouped experts, and SID head) then run on only $C$ rows across \emph{all} layers.
+\textbf{Data-driven 16-layer funnel schedules.} Rather than hand-tuning per-layer expert caps, we measure each layer's empirical cumulative router mass on a test-disjoint \texttt{fit} split: for a retention level $\alpha \in [0.94, 0.999]$, layer $\ell$'s cap $m_\ell(\alpha)$ is the smallest multiple of 4 whose top-$m_\ell$ experts cover $\alpha$ of user mass (clamped to $[12, 56]$). We sweep $\alpha$ on a disjoint \texttt{tune} split and freeze the tightest schedule clearing Display ($\ge 99.6\%$ ov., $\ge 95\%$ ord.) or Pool ($\ge 98.5\%$ ov.) before touching test data. During serving, layers $L_0$--$L_{13}$ select the top-$m_\ell$ experts by user-aggregated router score while $L_{14}$--$L_{15}$ rank experts by \textsc{CausalJudge}'s user-aggregated causal score $\sum_{b} \widehat{y}_{b,r}\,\1[e_{b,r}=e]$.
 
-A naive PyTorch gather of history KV caches \texttt{c0[req\_id]} copies $\sim$2.8\,GB per step across 28 layers, making Step 2 \textbf{56.6\% slower} than rectangular decoding. Instead, we implement a 50-line zero-copy Triton ragged attention kernel (\texttt{flat\_attn}): each program handles one (\texttt{flat\_token} $c$, \texttt{query\_head} $q_h$) pair, indexes \texttt{req = REQ[c]}, and reads the shared prefill KV cache \texttt{[BS, H\_kv, L, D]} (only 3.1\,MB/layer, resident in A100's 40\,MB L2 cache) plus up to 3 flat-packed ancestor KV slots directly without copying. On \textsc{Qwen3-1.7B} Step 2, \texttt{flat\_attn} matches rectangular SDPA at $C/BS = 16$ (27.89\,ms vs.\ 27.56\,ms) and surpasses it at $C/BS = 12$ (22.46\,ms vs.\ 23.05\,ms, $-55.0\%$ vs.\ full).
+\subsection{Two-Regime Hardware Execution and Batch-Invariant Triton Kernels}
+\label{sec:method_sys}
+Physical A100 profiling (Figure~\ref{fig:roofline}a) reveals why a single pruning mechanism cannot optimize all serving regimes:
+
+\textbf{Regime 1: HBM Expert-Weight Bandwidth ($BS=1$--$16$).} At small/medium batch sizes, decoding 32 branches touches 45--63 unique experts per layer, so HBM weight traffic (805\,MB/layer) dominates compute. Eliminating 12/32 branches leaves 20 branches that still activate 50+ unique experts, yielding only +5.6\% speedup at $BS=4$. We break this bandwidth wall with a zero-host-sync CUDA-Graph Triton kernel (\texttt{project\_expert\_cap}): given a per-request active-expert set $S_u$ of size $m_\ell$, a compact expert-ID map skips \emph{loading} cold experts from HBM entirely while running surviving routed slots with zero dynamic allocations or CPU-GPU syncs. Similarly, \texttt{project\_topk} restricts each token to its top-$k'$ ($k' \in \{4,6\}$) slots predicted by \textsc{CausalJudge}.
+
+\textbf{Regime 2: Compute Bound ($BS=32$--$64$).} At large batch sizes, multiple users collectively activate nearly all 64 experts regardless of per-user caps, so matrix-multiply FLOPs dominate. Here, per-request branch elimination driven by our 1-decode multi-$K$ \textsc{PruneHead} MLP (64--48 SiLU units, $<0.05$\,ms overhead, $6.9\times$--$7.6\times$ faster offline calibration than counterfactual caching: 9.7--9.9\,s vs.\ 68.1--73.7\,s per 4,096 users) removes outsider branches across \emph{all} layers. We support three strictly \textbf{request-independent} schedules frozen on \texttt{tune}: fixed per-request \texttt{quota} ($m_t$ branches/req), per-branch risk \texttt{threshold} ($\widehat{p}_b(10) > \tau_t$), and cumulative miss-risk \texttt{mass}. To execute ragged widths without copying 2.8\,GB/step of history KV caches, we build a 50-line zero-copy Triton flat-packed attention kernel (\texttt{flat\_attn}) that indexes the shared L2-resident prefill KV cache directly via \texttt{req = REQ[c]}, matching rectangular SDPA at $C/BS=16$ (27.89 vs.\ 27.56\,ms) and surpassing it at $C/BS=12$ (22.46 vs.\ 23.05\,ms).
+
+\textbf{Eliminating the BF16 split-$K$ drift trap.} Variable-shape ragged execution exposes a severe hidden systems bug (Figure~\ref{fig:large_batch}b): even with 100\% logically request-independent thresholds, cuBLAS BF16 GEMMs switch split-$K$ reduction schedules as total flattened tokens $M$ varies~\citep{he2025defeating}. Specifically, Dense \texttt{down\_proj} ($6144\!\to\!2048$) drifts on 10/15 capacities (40.4\% of outputs differ by 1 ULP) and MoE router \texttt{gate} ($2048\!\to\!64$) drifts on 11/15 capacities (42.2\% differ, flipping top-8 expert routes across all 16 layers), collapsing physical exact-order match to \textbf{50.5\%--67.6\%} (Dense) and \textbf{7.4\%--26.5\%} (MoE) with \textbf{276--1,588/3,008} stress-batching swaps! Replacing only the non-invariant projections with a 20-line fixed-$K$-loop FP32-accumulating Triton GEMM (\texttt{bi\_linear}) restores bit-exact batch invariance (\texttt{max\_abs} $= 0.0$ across capacities) and \textbf{0/3,008} physical stress swaps at only $\sim$0.04\,ms/layer on MoE routers.
+
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{End-to-End \textsc{OLMoE-6.9B-Rec} and Frozen \textsc{OLMoE}: \textsc{CausalJudge} vs.\ \textsc{CASE}}
 
 \begin{table*}[t]
 \centering
-\caption{\textbf{Main physical A100 results ($BS=64$, $n=3,008$ test users/domain) at Direct Display fidelity ($\ge 99.5\%$ overlap, $\ge 95\%$ exact order).} All elimination methods use 1-decode supervision, pass all targets (54/54 configs including Pool), achieve 100.0\% Top-1 match (99.97\% on MoE ML1M \texttt{quota}), and incur \textbf{0/3,008} stress-batching swaps. \emph{Skip (Thresh.)} is the batch-independent late-FFN/expert skipping baseline from identical splits. Speedup is relative to each backend's full 32$\times$32 P95 (with paired block-bootstrap 95\% CIs).}
+\caption{\textbf{Model-internal MoE expert selection showdown across all 5 benchmarks (zero branches eliminated).} We compare static global frequency (\textsc{PruneRec}-style), native user router, the \emph{post-expert} \textsc{CASE} layer-output norm oracle (upper bound requiring full expert execution), and our \emph{pre-expert} \textsc{CausalJudge} (zero extra expert FLOPs). On end-to-end \textsc{OLMoE-6.9B-Rec} ($n=1,024$ test users), Display and Pool 16-layer funnel schedules are frozen strictly on \texttt{tune}; full NDCG@10 is $0.11475$ (Office) and $0.11719$ (Industrial).}
+\label{tab:moe_showdown}
+\vskip 0.04in
+\setlength{\tabcolsep}{2.5pt}
+\scriptsize
+\begin{tabular}{llcccccccc}
+\toprule
+& & \multicolumn{2}{c}{Global Static} & \multicolumn{2}{c}{User Router} & \multicolumn{2}{c}{\textsc{CASE} (Post UB)} & \multicolumn{2}{c}{\textbf{\textsc{CausalJudge} (Pre, Ours)}} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}\cmidrule(lr){9-10}
+Backbone & Benchmark / Config & Ov. & Ord. & Ov. & Ord. & Ov. & Ord. & Ov. & Ord.\ [vs.\ CASE] \\
+\midrule
+\multirow{3}{*}{\textsc{OLMoE-6.9B}}
+  & Baby ($L_{15}, m=32/64$)   & 98.79 & 60.2 & 99.67 & 85.4 & 99.55 & 85.0 & 99.59 & \textbf{90.0} (+5.0\,pp) \\
+  & Sports ($L_{15}, m=32/64$) & 98.36 & 49.6 & 99.28 & 72.7 & 99.45 & 74.8 & \textbf{99.65} & \textbf{84.4} (+9.6\,pp) \\
+  & ML1M ($L_{15}, m=32/64$)   & 97.30 & 35.2 & 99.08 & 72.9 & 99.26 & 73.8 & \textbf{99.63} & \textbf{85.2} (+11.4\,pp) \\
+\midrule
+\multirow{6}{*}{\shortstack[l]{E2E \textsc{OLMoE-}\\\textsc{6.9B-Rec}\\(All 16 Routers\\Trained)}}
+  & Office \texttt{funnel\_disp} (33.8/64) & 99.09 & 66.0 & \textbf{99.95} & 97.9 & 99.94 & 96.8 & \textbf{99.95} & \textbf{98.3} (+1.5, $\Delta$N=0) \\
+  & Ind.\ \texttt{funnel\_disp} (34.8/64)  & 98.77 & 56.1 & 99.88 & 95.2 & 99.86 & 95.1 & \textbf{99.92} & \textbf{95.4} (+0.3, $\Delta$N=0) \\
+  & Ind.\ \texttt{funnel\_pool} (27.5/64)  & 97.53 & 32.0 & 98.60 & 53.9 & 98.54 & 50.9 & \textbf{98.87} & \textbf{60.5} (+9.6\,pp) \\
+  & Office ($L_{14\text{-}15}, m=16/64$)   & 99.63 & 88.8 & 99.82 & 94.4 & 99.82 & 94.6 & \textbf{99.92} & \textbf{97.5} (+2.9, 100\% T1) \\
+  & Ind.\ ($L_{14\text{-}15}, m=16/64$)    & 98.88 & 62.0 & 99.32 & 74.1 & 99.36 & 74.5 & \textbf{99.63} & \textbf{85.4} (+10.9\,pp) \\
+  & Off./Ind.\ Token ($L_{15}, k=6/8$)     & --- & --- & 98.7/98.2 & 58.8/40.2 & 98.8/98.2 & 57.6/40.0 & \textbf{99.1}/98.1 & \textbf{64.8/46.9} (+7.2/+6.9) \\
+\bottomrule
+\end{tabular}
+\vskip -0.06in
+\end{table*}
+
+Table~\ref{tab:moe_showdown} and Figure~\ref{fig:anatomy}(c) evaluate expert selection across all 5 MoE benchmarks (3 frozen \textsc{OLMoE-6.9B}, $n=512$; 2 end-to-end \textsc{OLMoE-6.9B-Rec}, $n=1,024$) with zero test leakage. \textbf{(1) Pre-expert \textsc{CausalJudge} beats post-expert \textsc{CASE} everywhere.} Although \textsc{CASE} observes exact post-expert output norms $\|\Delta h_{b,r}\|_2$, it barely improves over the router (and trails it on Baby $m=32$, Office display, and Industrial pool)---explaining why prior dynamic skipping struggles against static-$k$ baselines~\citep{steimle2026dontskip}. Readout-subspace alignment lifts our \emph{pre-expert} \textsc{CausalJudge} by \textbf{+5.0--11.4\,pp} exact order over \textsc{CASE} on frozen \textsc{OLMoE} ($m=32/64$; +7.6--11.5\,pp at $m=24/64$), \textbf{+2.9/+10.9\,pp} on end-to-end \textsc{OLMoE-6.9B-Rec} ($L_{14\text{-}15}, m=16$), \textbf{+9.6\,pp} on Industrial \texttt{funnel\_pool}, and \textbf{+7.2/+6.9\,pp} at within-token $k=6/8$ (64.8\% vs.\ 57.6\% Office; 46.9\% vs.\ 40.0\% Industrial). \textbf{(2) Zero-branch-cut funnels preserve exact NDCG@10.} On \textsc{OLMoE-6.9B-Rec}, frozen display funnels halve average active experts ($64 \to 33.8$ Office, $34.8$ Industrial; Appendix Table~\ref{tab:funnels}) while keeping \textbf{99.95\%/99.92\%} overlap, \textbf{98.3\%/95.4\%} exact order, and \textbf{0.00000} test NDCG@10 loss ($0.11475$/$0.11719$). \textbf{(3) Real A100 speedups at $BS=1$--$16$.} Figure~\ref{fig:e2e}(a) shows CUDA-Graph A100 speedups of these exact funnels: at $BS=4$--$8$, \texttt{funnel\_display} gains +5.8\%--7.0\%, \texttt{funnel\_pool} gains \textbf{+11.9\%--14.9\%}, and \texttt{funnel\_ultra} (avg.\ 22.0/64, 98.81\% ov., zero NDCG loss) reaches \textbf{+22.1\%} ($BS=4$), \textbf{+20.1\%} ($BS=8$), \textbf{+13.0\%} ($BS=16$), and \textbf{+12.2\%} ($BS=1$).
+
+\subsection{Two-Regime Roofline and Large-Batch A100 Benchmark}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.84\textwidth]{figures/fig3_large_batch_main.pdf}
+\vskip -0.11in
+\caption{\textbf{Large-batch ($BS=64$) A100 benchmark ($n=3,008$ test users/domain) and BF16 split-$K$ invariance audit.} (a) At strict display fidelity ($\ge 99.5\%$ ov., $\ge 95\%$ ord., 0/3,008 swaps), branch elimination yields +25.4\%--29.0\% (Dense) and +17.3\%--20.2\% (MoE) P95 speedup vs.\ $-2.1\%$ to $+2.9\%$ for skipping. (b) Standard cuBLAS BF16 split-$K$ drift collapses ragged exact-order match to 7.4\%--65.6\% with 276--1,588 swaps; our 20-line \texttt{bi\_linear} Triton kernel restores $>95\%$ exact order and \textbf{0/3,008} swaps across all 6 setups.}
+\label{fig:large_batch}
+\vskip -0.08in
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{\textbf{Large-batch physical A100 results ($BS=64$, $n=3,008$ test users/domain) at Direct Display fidelity ($\ge 99.5\%$ overlap, $\ge 95\%$ exact order).} All 54/54 configurations (including Pool in Appendix Table~\ref{tab:pool}) pass pre-registered SHA-256-frozen targets with 100.0\% Top-1 match (99.97\% on MoE ML1M \texttt{quota}) and \textbf{0/3,008} adversarial stress-batching swaps. Speedup is vs.\ each backend's full 32$\times$32 P95 (paired block-bootstrap 95\% CIs).}
 \label{tab:main}
 \vskip 0.04in
+\renewcommand{\arraystretch}{0.91}
 \setlength{\tabcolsep}{3.0pt}
 \scriptsize
 \begin{tabular}{llcccccccc}
 \toprule
 Model & Dom. & Method & Cap & Ov. (\%) & Ord. (\%) & P50 (ms) & P95 (ms) & P95 Speedup [95\% CI] & Swaps \\
 \midrule
-\multirow{12}{*}{\rotatebox[origin=c]{90}{\textsc{Qwen3-1.7B} Dense}}
-& \multirow{4}{*}{Baby}
+\multirow{9}{*}{\rotatebox[origin=c]{90}{\textsc{Qwen3-1.7B} Dense}}
+& \multirow{3}{*}{Baby}
   & Skip (Thresh.) & 61.9 & 99.77 & 97.87 & 145.6 & 145.7 & $-2.11\%$ $[-2.23, -2.01]$ & 0 \\
-& & Parent Prune (\texttt{rank}) & 62.0 & 99.73 & 97.34 & 149.1 & 149.5 & $+0.94\%$ $[+0.86, +1.79]$ & 0 \\
 & & Elim.\ Quota (Ours) & 42.0 & 99.63 & 96.38 & 111.6 & \textbf{111.6} & \textbf{+26.03\%} $[+25.98, +26.62]$ & \textbf{0} \\
 & & Elim.\ Ragged Mass & 39.7 & 99.53 & 95.51 & \textbf{108.1} & 112.5 & +25.43\% $[+25.37, +26.02]$ & \textbf{0} \\
 \cmidrule(lr){2-10}
-& \multirow{4}{*}{Sports}
+& \multirow{3}{*}{Sports}
   & Skip (Thresh.) & 55.7 & 99.66 & 96.71 & 143.9 & 144.1 & $-1.15\%$ $[-1.17, -1.05]$ & 0 \\
-& & Parent Prune (\texttt{rank}) & 64.0 & 100.0 & 100.0 & 150.6 & 150.9 & $-0.07\%$ $[-0.43, +0.31]$ & 0 \\
 & & Elim.\ Quota (Ours) & 40.0 & 99.62 & 96.24 & 107.0 & \textbf{107.1} & \textbf{+28.99\%} $[+28.90, +29.15]$ & \textbf{0} \\
 & & Elim.\ Ragged Mass & 37.7 & 99.59 & 96.04 & \textbf{106.5} & 107.9 & +28.43\% $[+28.31, +28.58]$ & \textbf{0} \\
 \cmidrule(lr){2-10}
-& \multirow{4}{*}{ML1M}
+& \multirow{3}{*}{ML1M}
   & Skip (Thresh.) & 56.1 & 99.62 & 96.38 & 143.7 & 143.9 & $-0.76\%$ $[-1.01, -0.66]$ & 0 \\
-& & Parent Prune (\texttt{rank}) & 58.0 & 99.57 & 95.88 & 134.8 & 134.9 & $+10.42\%$ $[+10.34, +10.81]$ & 0 \\
 & & Elim.\ Quota (Ours) & 44.0 & 99.55 & 95.68 & 113.1 & 113.1 & +24.90\% $[+24.71, +25.26]$ & \textbf{0} \\
 & & Elim.\ Ragged Mass & 40.4 & 99.65 & 96.64 & \textbf{108.2} & \textbf{109.9} & \textbf{+27.02\%} $[+24.33, +27.35]$ & \textbf{0} \\
 \midrule
-\multirow{12}{*}{\rotatebox[origin=c]{90}{\textsc{OLMoE-6.9B} MoE}}
-& \multirow{4}{*}{Baby}
+\multirow{9}{*}{\rotatebox[origin=c]{90}{\textsc{OLMoE-6.9B} MoE}}
+& \multirow{3}{*}{Baby}
   & Skip (Thresh.) & 48.0 & 99.64 & 96.44 & 145.1 & 146.6 & $+2.25\%$ $[+1.97, +2.46]$ & 0 \\
-& & Parent Prune (\texttt{rank}) & 62.0 & 99.78 & 97.84 & 147.0 & 148.5 & $+1.64\%$ $[+1.30, +2.02]$ & 0 \\
 & & Elim.\ Quota (Ours) & 46.0 & 99.70 & 97.17 & \textbf{120.6} & \textbf{122.1} & \textbf{+19.16\%} $[+18.97, +19.43]$ & \textbf{0} \\
 & & Elim.\ Ragged Thresh. & 45.9 & 99.66 & 96.71 & 121.3 & 124.4 & +17.60\% $[+17.38, +17.94]$ & \textbf{0} \\
 \cmidrule(lr){2-10}
-& \multirow{4}{*}{Sports}
+& \multirow{3}{*}{Sports}
   & Skip (Thresh.) & 48.1 & 99.58 & 95.88 & 145.8 & 147.3 & $+2.10\%$ $[+1.74, +2.44]$ & 0 \\
-& & Parent Prune (\texttt{rank}) & 64.0 & 100.0 & 100.0 & 150.0 & 151.2 & $+0.05\%$ $[-0.14, +0.35]$ & 0 \\
 & & Elim.\ Quota (Ours) & 50.0 & 99.65 & 96.61 & 129.9 & 130.9 & +13.48\% $[+13.31, +13.84]$ & \textbf{0} \\
 & & Elim.\ Ragged Mass & 46.2 & 99.61 & 96.21 & \textbf{122.2} & \textbf{125.1} & \textbf{+17.30\%} $[+16.91, +17.64]$ & \textbf{0} \\
 \cmidrule(lr){2-10}
-& \multirow{4}{*}{ML1M}
+& \multirow{3}{*}{ML1M}
   & Skip (Thresh.) & 46.1 & 99.76 & 97.64 & 143.0 & 144.2 & $+2.93\%$ $[+2.54, +3.14]$ & 0 \\
-& & Parent Prune (\texttt{rank}) & 60.0 & 99.67 & 96.84 & 143.8 & 144.7 & $+3.06\%$ $[+2.94, +3.27]$ & 0 \\
 & & Elim.\ Quota (Ours) & 48.0 & 99.60 & 96.24 & 122.7 & 123.4 & +17.37\% $[+17.23, +17.49]$ & \textbf{0} \\
 & & Elim.\ Ragged Mass & 42.4 & 99.64 & 96.44 & \textbf{117.0} & \textbf{119.2} & \textbf{+20.20\%} $[+18.58, +20.35]$ & \textbf{0} \\
 \bottomrule
@@ -267,67 +321,24 @@ Model & Dom. & Method & Cap & Ov. (\%) & Ord. (\%) & P50 (ms) & P95 (ms) & P95 S
 \vskip -0.06in
 \end{table*}
 
-\subsection{The Hidden BF16 Split-$K$ Trap and Batch-Invariant Execution}
-\label{sec:bf16}
-When we first ran physically timed variable-shape pruning across all 16--28 layers, we uncovered a striking systems failure (Figure~\ref{fig:invariance}a): even with 100\% logically request-independent thresholds, physical exact-order match collapsed to \textbf{50.5\%--67.6\%} on Dense and \textbf{7.4\%--26.5\%} on MoE, while stress re-batching caused \textbf{276--723} (Dense) and \textbf{1,353--1,588} (MoE) physical user swaps out of 3,008!
+\textbf{Two-Regime MoE Roofline ($BS = 1 \dots 64$).} Figure~\ref{fig:roofline}(a) benchmarks our zero-sync CUDA-Graph Step-3 MoE engine on \textsc{OLMoE-6.9B} Sports across six batch sizes. At $BS=1, 4, 8$, internal active-expert capping (\texttt{cap\_24}) achieves \textbf{+23.9\%, +25.6\%, and +25.1\%} speedup (\texttt{cap\_16}: +34.5\%--34.9\%), outperforming external branch elimination (\texttt{branch\_20}: +12.1\%, +5.6\%, +7.5\%) by up to \textbf{4.5$\times$}. At $BS=16$, the curves cross (\texttt{cap\_24} +17.5\% vs.\ \texttt{branch\_20} +13.8\%), while composing them (\texttt{unified\_b20\_cap24}) reaches \textbf{+33.8\%}. At $BS=32, 64$, branch elimination dominates (+21.8\%, +31.1\%) while per-user capping saturates (+7.9\%, +3.1\%) as batches collectively load all 64 experts; composing branch elimination with within-token $k=6/8$ pruning (\texttt{unified\_b20\_k6}) reaches \textbf{+28.9\%} ($BS=32$) and \textbf{+37.7\%} ($BS=64$).
 
-Isolating every projection shape across $M \in \{4,6,\dots,32\} \times 64$ reveals the exact cause, echoing recent findings on batch-dependent LLM nondeterminism~\citep{he2025defeating}: cuBLAS BF16 GEMMs dynamically switch split-$K$ reduction schedules as $M$ varies. While \texttt{q\_proj}, \texttt{o\_proj}, \texttt{gate\_proj}, and \texttt{up\_proj} are bit-exact across all capacities, \textbf{Dense \texttt{down\_proj} ($6144 \to 2048$)} drifts on 10/15 capacities (40.4\% of elements differ by 1 ULP) and \textbf{MoE router \texttt{gate} ($2048 \to 64$)} drifts on 11/15 capacities (42.2\% differ, flipping top-8 expert assignments across all 16 layers). On \textsc{Qwen2-1.5B}, \texttt{down\_proj} ($8960 \to 1536$) similarly drifts on 10/14 capacities.
+\textbf{Large-batch end-to-end benchmark across 6 Dense/MoE setups ($BS=64$).} Table~\ref{tab:main} and Figure~\ref{fig:large_batch} present our pre-registered, SHA-256-frozen A100 benchmark ($n=3,008$ test users/domain, 94 interleaved timed CUDA-Graph batches/method, audited across 345,912 physical outputs). At strict display fidelity ($\ge 99.5\%$ ov., $\ge 95\%$ ord.), late-layer skipping slows Dense down ($-0.76\%$ to $-2.11\%$) and adds only $+2.10\%$--$2.93\%$ on MoE; naive parent-score pruning (\texttt{rank}) stalls at $0\%$--$10.4\%$. Our batch-invariant branch elimination delivers \textbf{+26.03\%, +28.99\%, and +27.02\%} P95 speedup on Dense (+21.8\%--24.9\% even vs.\ non-invariant cuBLAS full!) and \textbf{+19.16\%, +17.30\%, and +20.20\%} on MoE ($6.9\times$--$8.5\times$ larger than skipping), rising to \textbf{+32.8\%--34.8\%} (Dense) and \textbf{+23.9\%--25.7\%} (MoE) for Candidate Pool ($\ge 98\%$ overlap; Appendix Table~\ref{tab:pool}). On heterogeneous domains (Dense ML1M, MoE Sports/ML1M), zero-copy ragged \texttt{mass} beats fixed \texttt{quota} on both P50 and P95; under 16,000-batch Poisson queueing at 95\% load, ragged \texttt{mass} wins on 5/6 setups, cutting queueing P95 by \textbf{+17.9\%--18.8\%} (Dense) and \textbf{+13.6\%--15.0\%} (MoE). Every run has zero NDCG@10 degradation (95\% CIs contain 0) and \textbf{0/3,008} stress-batching swaps (vs.\ 61--390 for batch-pooled budgeting and 276--1,588 before \texttt{bi\_linear}).
 
-We eliminate this trap completely without padding waste by replacing only the non-invariant projections (\texttt{down\_proj} and \texttt{k/v\_proj} in Dense; \texttt{gate} in MoE; \texttt{q/k/v/o/down\_proj} in Qwen2) with a 20-line fixed-$K$-loop Triton GEMM (\texttt{bi\_linear}) that accumulates in FP32 with identical tile order regardless of $M$. Combined with token-independent \texttt{flat\_attn} and fixed-$K$ grouped MoE Triton kernels, full 16- and 28-layer forward passes achieve \textbf{0 differing elements} (\texttt{max\_abs} $= 0.0$) between $M=2048$ and $M=1280$, restoring \textbf{0/3,008 physical stress swaps} across all 36 stress runs while adding only $\sim$0.04\,ms/layer for MoE routing and $\sim$0.1\,ms/layer for Dense \texttt{down\_proj}.
-
-\section{Experiments}
-\label{sec:experiments}
+\subsection{End-to-End 5-Step \textsc{MiniOneRec}, Stability, and Certificates}
 
 \begin{figure*}[t]
 \centering
-\includegraphics[width=0.86\textwidth]{figures/fig2_main_speedup.pdf}
-\vskip -0.10in
-\caption{\textbf{End-to-end A100 P95 speedups across all 6 Dense and MoE setups ($n=3,008$/domain, $BS=64$).} (a) At display fidelity ($\ge 99.5\%$ ov., $\ge 95\%$ ord., 0/3,008 stress swaps), elimination achieves +25.4\%--29.0\% (Dense) and +17.3\%--20.2\% (MoE) vs.\ $-2.1\%$ to $+2.9\%$ for skipping. (b) Pool elimination reaches +23.9\%--34.8\%; display ragged \texttt{mass} cuts 95\%-load queueing P95 by +13.6\%--18.8\%.}
-\label{fig:main}
-\vskip -0.10in
+\includegraphics[width=0.84\textwidth]{figures/fig4_e2e_rec.pdf}
+\vskip -0.11in
+\caption{\textbf{End-to-end generative recommendation validation.} (a) Physical A100 P50 speedup of frozen 16-layer funnels on end-to-end \textsc{OLMoE-6.9B-Rec} (Office \& Industrial, zero branches eliminated, zero NDCG@10 loss). (b) Physical A100 P95 speedup on official 5-step \textsc{MiniOneRec} (\textsc{Qwen2-1.5B}, real RQ-VAE SIDs + \texttt{\textbackslash n} + \texttt{EOS}, $BS=32$, Office 4,866 reqs \& Industrial 4,533 reqs).}
+\label{fig:e2e}
+\vskip -0.08in
 \end{figure*}
-
-\subsection{Experimental Protocol}
-\textbf{Suite 1: Six Dense \& MoE Setups (Head-to-Head vs.\ Late-Layer Skipping).} We evaluate \textsc{Qwen3-1.7B-Base}~\citep{qwen32025} (28 layers, Dense) and \textsc{OLMoE-1B-7B-0924-Instruct}~\citep{muennighoff2025olmoe} (6.92B total, 16 layers, 64-choose-8 MoE) across Amazon Baby, Sports~\citep{he2016ups}, and MovieLens-1M~\citep{harper2015movielens} (plus 4-step MoE certificates on MovieLens-20M and MIND-50K~\citep{wu2020mind}) using identical user-disjoint splits (\texttt{fit}, \texttt{tune}, and 3,008 held-out \texttt{test} users per domain, 47 batches of $BS=64$) and identical pre-registered validation criteria: \textbf{Direct Display} ($\ge 99.6\%$ overlap and $\ge 96.0\%$ exact order on \texttt{tune}, tested against $\ge 99.5\%$ / $\ge 95.0\%$) and \textbf{Candidate Pool} ($\ge 98.5\%$ overlap on \texttt{tune}, tested against $\ge 98.0\%$). All predictors, grids, and rules are SHA-256 frozen before running tests. All methods are physically timed with CUDA Graphs in randomized interleaved order over two full test passes (94 timed batches/method) on a single A100-SXM4-80GB GPU, including selector, compaction, host sync, attention, FFN/experts, output head, and final Top-10 sorting. Stress tests re-batch the exact same 3,008 users by predicted difficulty.
-
-\textbf{Suite 2: End-to-End 5-Step Generative Recommender (\textsc{MiniOneRec}).} To verify our method on end-to-end trained generative recommenders with real RQ-VAE SIDs and full 5-step termination (\texttt{<a\_i><b\_j><c\_k>\textbackslash n<EOS>}), we evaluate official \textsc{MiniOneRec} \textsc{Qwen2-1.5B}~\citep{yang2024qwen2,kong2025minionerec} checkpoints on Amazon Office (4,866 test requests) and Industrial (4,533 test requests) at $BS=32$, fitting 4-stage predictors on 70\% of test-disjoint validation users and freezing budgets on the remaining 30\% before physical test execution.
-
-\subsection{Main Results on Dense and MoE Backbones}
-
-Table~\ref{tab:main} and Figure~\ref{fig:main} summarize the physical A100 benchmarks across all 6 setups (full 54-config table including \texttt{threshold} and \texttt{pool} in Appendix~\ref{app:tables}). Three headline conclusions stand out:
-
-\textbf{1. Elimination turns negative/marginal speedups into 17\%--35\% real A100 gains.} At identical display fidelity ($\ge 99.5\%$ overlap, $\ge 95\%$ exact order), late-FFN skipping slowed Dense down by $-0.76\%$ to $-2.11\%$ (requiring 56--62/64 branch-equivalents to suppress outsider intrusion). Branch elimination slashes Dense P95 by \textbf{+26.03\%, +28.99\%, and +27.02\%} (even compared against the faster non-invariant cuBLAS full baseline of 142.5\,ms, our batch-invariant elimination is still \textbf{+21.8\%--24.9\%} faster!). On \textsc{OLMoE-6.9B}, P95 speedup jumps from $+2.10\%$--$2.93\%$ (skipping) to \textbf{+19.16\%, +17.30\%, and +20.20\%} ($6.9\times$--$8.5\times$ larger!). For candidate generation ($\ge 98\%$ overlap), elimination reaches \textbf{+32.8\%--34.8\%} on Dense and \textbf{+23.9\%--25.7\%} on MoE. Meanwhile, naive parent-score beam pruning (\texttt{rank}) fails to shrink beams on Sports (0\% speedup) and achieves only 0.9\%--10.4\% elsewhere.
-
-\textbf{2. Fixed quota vs.\ ragged elastic threshold: an instructive systems trade-off.} On domains with high user-difficulty heterogeneity (Dense ML1M, MoE Sports, MoE ML1M), zero-copy ragged \texttt{mass}/\texttt{threshold} saves 3.6--5.6 branches/request over \texttt{quota}, beating \texttt{quota} on \emph{both} P50 and P95 (e.g., MoE Sports +17.30\% vs.\ +13.48\%; MoE ML1M +20.20\% vs.\ +17.37\%; Dense ML1M +27.02\% vs.\ +24.90\%). On more homogeneous domains (Baby, Dense Sports), \texttt{quota}'s zero-sync rectangular graph slightly wins on raw batch P95, while ragged \texttt{mass} wins on P50 and dominates under realistic queueing load: in paired 16,000-batch Poisson FCFS queueing simulation at 95\% load (Figure~\ref{fig:main}b), ragged \texttt{mass} beats \texttt{quota} on \textbf{5/6 setups}, cutting end-to-end response P95 by \textbf{+17.9\%--18.8\%} (Dense) and \textbf{+13.6\%--15.0\%} (MoE), whereas late-FFN skipping increased Dense queueing P95 by $+2.3\%$ to $+9.5\%$.
-
-\textbf{3. Zero real-label degradation and zero stress swaps.} Across all 6 setups, ground-truth NDCG@10 differences versus full decoding have user-clustered 95\% CIs containing zero (literally $0.00000$ difference on 4/6 \texttt{quota} runs). Under adversarial difficulty-clustered batching, every elimination method incurs \textbf{0/3,008} user swaps---versus 61--390 swaps for batch-pooled budgeting and 276--1,588 swaps before our batch-invariant Triton fix (Figure~\ref{fig:invariance}a).
-
-\begin{figure*}[t]
-\centering
-\includegraphics[width=0.80\textwidth]{figures/fig3_invariance.pdf}
-\vskip -0.10in
-\caption{\textbf{Systems audit.} (a) Standard cuBLAS BF16 split-$K$ drift collapses ragged exact-order match to 7.4\%--65.6\% with 276--1,588 stress swaps (parentheses); our batch-invariant Triton GEMM (\texttt{bi\_linear}) restores $>95\%$ exact order and \textbf{0/3,008} swaps on all 6/6 setups. (b) Batch-size roofline scaling on Sports ($BS \in \{1, 8, 16, 32, 64\}$).}
-\label{fig:invariance}
-\vskip -0.10in
-\end{figure*}
-
-\begin{figure*}[t]
-\centering
-\includegraphics[width=0.80\textwidth]{figures/fig4_mini5.pdf}
-\vskip -0.10in
-\caption{\textbf{End-to-end 5-step \textsc{MiniOneRec} (\textsc{Qwen2-1.5B}, real RQ-VAE SIDs + \texttt{\textbackslash n} + \texttt{EOS}, $BS=32$).} (a) Physical A100 P95 speedups on Office (4,866 reqs) and Industrial (4,533 reqs). (b) Top-10 overlap vs.\ exact-order match: 4-stage elimination dominates single-step pruning (\texttt{step3\_only}) on both speed and exact order.}
-\label{fig:mini5}
-\vskip -0.10in
-\end{figure*}
-
-\subsection{End-to-End 5-Step Generative Recommendation (\textsc{MiniOneRec})}
-\label{sec:mini5}
-
-Table~\ref{tab:mini5} and Figure~\ref{fig:mini5} evaluate our batch-invariant 4-stage elimination engine across all multi-branch steps (\texttt{SID2}, \texttt{SID3}, \texttt{\textbackslash n}, and \texttt{EOS}) on official end-to-end \textsc{MiniOneRec} \textsc{Qwen2-1.5B} checkpoints at $BS=32$ (full 128-branch decode: 240.50\,ms on Office, 241.43\,ms on Industrial).
 
 \begin{table}[t]
 \centering
-\caption{\textbf{End-to-end 5-step \textsc{MiniOneRec} (\textsc{Qwen2-1.5B}, $BS=32$) physical A100 results} on Office (4,866 reqs) and Industrial (4,533 reqs). All 95\% CIs of SID and unique-SID NDCG@10 differences vs.\ \texttt{full5} contain zero.}
+\caption{\textbf{End-to-end 5-step \textsc{MiniOneRec} (\textsc{Qwen2-1.5B}, $BS=32$) physical A100 results.} All 95\% CIs of SID and unique-SID NDCG@10 differences vs.\ \texttt{full5} contain zero (\texttt{quota5\_disp}: literally $0.00000$ diff).}
 \label{tab:mini5}
 \vskip 0.04in
 \setlength{\tabcolsep}{1.9pt}
@@ -348,29 +359,24 @@ Method & Ov. & Ord. & P95 & Spd. & Ov. & Ord. & P95 & Spd. \\
 \texttt{thresh5\_pool} & 98.68 & 89.15 & 223.5 & +7.1\% & 98.68 & 89.23 & 216.5 & +10.3\% \\
 \bottomrule
 \end{tabular}
-\vskip -0.06in
+\vskip -0.08in
 \end{table}
 
-Three findings validate end-to-end generality: (1) Compared to pruning only Step 3 (\texttt{step3\_only}, which gets +5.9\% speedup at only 54.4\%/71.7\% exact order), our 4-stage \texttt{quota5\_display} clears strict display fidelity (\textbf{99.64\%/96.63\%} on Office, \textbf{99.56\%/96.16\%} on Industrial; 99.94\%/100.0\% Top-1) while accelerating P95 by \textbf{+7.57\%} and \textbf{+10.46\%} (with literally $0.00000$ SID and unique-SID NDCG@10 difference: $0.12526$ / $0.11732$). At candidate-pool fidelity, \texttt{quota5\_pool} reaches \textbf{+11.12\%} and \textbf{+13.98\%} P95 speedup (beating \texttt{rank5\_pool} by +3.5\,pp and +1.9\,pp). (2) Frozen budgets expose strong \emph{stage-dependent prunability}: early SID steps require wider beams (Office display: $[32, 32, 28, 16]$; Industrial: $[32, 30, 24, 16]$), whereas termination steps (\texttt{\textbackslash n}, \texttt{EOS}) can be halved to 16--14 branches without hurting Eq.~\eqref{eq:score_decomp}'s $\log M_b$ shift. (3) At $BS=32$ across 4 stages, rounding ragged capacities up to multiples of $2 \cdot BS = 64$ adds 3.4--4.2 padded branch-equivalents, making zero-sync \texttt{quota5} consistently faster than \texttt{thresh5} (though \texttt{thresh5\_pool} still achieves +13.2\% P50 speedup on Industrial).
+\textbf{5-Step \textsc{MiniOneRec} (\textsc{Qwen2-1.5B}).} Table~\ref{tab:mini5} and Figure~\ref{fig:e2e}(b) evaluate our 4-stage batch-invariant engine across all multi-branch steps (\texttt{SID2}, \texttt{SID3}, \texttt{\textbackslash n}, \texttt{EOS}) at $BS=32$ (70/30 validation fit/tune freeze). Whereas single-step pruning (\texttt{step3\_only}) drops exact order to 54.4\%/71.7\%, \texttt{quota5\_disp} clears strict display fidelity (99.64\%/96.63\% Office; 99.56\%/96.16\% Industrial; 99.94\%/100.0\% Top-1) with \textbf{+7.57\%} and \textbf{+10.46\%} P95 speedup and $0.00000$ NDCG@10 difference ($0.12526$ / $0.11732$). At pool fidelity, \texttt{quota5\_pool} reaches \textbf{+11.12\%} and \textbf{+13.98\%} (+3.5/+1.9\,pp over \texttt{rank5\_pool}).
 
-\subsection{Sensitivity, Stability, and Exact Certificates}
-\textbf{Batch-size roofline scaling.} Figure~\ref{fig:invariance}(b) measures physical CUDA Graph P95 speedup across $BS \in \{1, 8, 16, 32, 64\}$ on Sports: from bandwidth-bound $BS=1$ ($+1.6\%$--$4.5\%$) through $BS=16$--$32$ ($+10.5\%$--$28.3\%$ Dense, $+5.3\%$--$16.3\%$ MoE) up to $+29.0\%$--$34.8\%$ / $+13.5\%$--$23.9\%$ at $BS=64$.
-
-\textbf{Multi-seed stability.} Retraining \textsc{PruneHead} across 3 seeds (\texttt{41891, 41, 62}) on all 6 setups yields $<0.02$\,pp overlap std and $<0.15$\,pp exact-order std (e.g., MoE Baby: $[99.71, 99.71, 99.71]\%$ / $[97.27, 97.24, 97.21]\%$; Appendix Table~\ref{tab:seeds}).
-
-\textbf{Exact certificates.} On 4-step MoEs (MovieLens-20M, MIND-50K), Proposition~\ref{prop:cert}'s deterministic two-pass certificate achieves \textbf{0 exact-order errors} across 12,376 requests while cutting A100 P50 by \textbf{+12.42\% / +12.93\%} (25.0 / 22.8 vs.\ 64 expert calls). On 5-step \textsc{MiniOneRec}, 80.8\% (Office) and 88.6\% (Industrial) of requests are provably safe at $m=16$ before \texttt{EOS} (vs.\ 22.6\% / 50.6\% before \texttt{\textbackslash n}).
+\textbf{Multi-seed stability and exact certificates.} Retraining \textsc{PruneHead} across 3 seeds on all 6 setups yields $<0.02$\,pp overlap std and $<0.15$\,pp exact-order std (Appendix Table~\ref{tab:seeds}). On 4-step MoEs (MovieLens-20M, MIND-50K), Proposition~\ref{prop:cert}'s deterministic certificate achieves \textbf{0 exact-order errors} across 12,376 requests while cutting A100 P50 by \textbf{+12.42\% / +12.93\%}; on 5-step \textsc{MiniOneRec}, 80.8\% (Office) and 88.6\% (Industrial) of requests are provably safe at $m=16$ before \texttt{EOS}.
 
 \section{Related Work and Limitations}
 \label{sec:related}
 
-\textbf{Generative recommendation inference.} \textsc{TIGER}~\citep{rajput2023tiger}, \textsc{OneRec-V2}~\citep{onerec2025v2}, and \textsc{MiniOneRec}~\citep{kong2025minionerec} decode item SIDs via constrained beam search. Speculative decoding~\citep{leviathan2023speculative} methods---\textsc{AtSpeed}~\citep{lin2025atspeed} (aligned draft model) and \textsc{NEZHA}~\citep{wang2026nezha} (internal draft head + hash verification)---are orthogonal and complementary: our branch elimination shrinks the active beam inside the target model itself with zero external draft model.
+\textbf{MoE expert skipping and speculative verification.} \textsc{CASE}~\citep{zong2027case} skips experts via layer-output norm $\|\Delta h_e\|$; \citet{steimle2026dontskip} show general dynamic skipping rarely beats static-$k$; \textsc{AcceptMoE}~\citep{liang2027acceptmoe} sizes speculative verifier expert sets from commitment-weighted router scores. We prove that in Top-$K$ recommendation both routers and isotropic norms miss readout-subspace alignment, enabling pre-expert \textsc{CausalJudge} to beat even the post-expert \textsc{CASE} oracle, while active-expert capping complements branch elimination across the A100 roofline.
 
-\textbf{Dynamic sparsity and batch-invariant inference.} Contextual sparsity~\citep{liu2023dejavu}, activation sparsification~\citep{song2024turbosparse}, early exit~\citep{elhoushi2024layerskip}, and user-adaptive layer skipping~\citep{chen2021skiprec} prune via local signals. We explain why keeping skipped branches alive fails in Top-$K$ ranking via outsider intrusion, and connect IO-aware ragged attention~\citep{dao2022flashattention} to batch-invariant GPU execution~\citep{he2025defeating,tillet2019triton}.
+\textbf{Generative recommendation and dynamic sparsity.} \textsc{TIGER}~\citep{rajput2023tiger}, \textsc{OneRec-V2}~\citep{onerec2025v2}, and \textsc{MiniOneRec}~\citep{kong2025minionerec} decode SIDs via beam search; \textsc{PruneRec}~\citep{zheng2025prunerec} statically prunes LLM recommenders; \textsc{SmartGR}~\citep{zhang2026smartgr} distills beam rankings; \textsc{AtSpeed}~\citep{lin2025atspeed} and \textsc{NEZHA}~\citep{wang2026nezha} apply speculative drafting; \textsc{Deja Vu}~\citep{liu2023dejavu}, \textsc{Turbo Sparse}~\citep{song2024turbosparse}, \textsc{LayerSkip}~\citep{elhoushi2024layerskip}, and \textsc{SkipRec}~\citep{chen2021skiprec} prune via local signals. Our Ranking Funnel proves static pruning trails user-specific sets by 23--62\,pp, our Outsider Intrusion theorem explains why branch skipping fails, and our batch-invariant Triton engine~\citep{tillet2019triton,dao2022flashattention,he2025defeating} composes orthogonally with speculative drafting.
 
-\textbf{Limitations.} (1) Suite 1 uses frozen pretrained backbones with trained SID heads; Suite 2 (\textsc{MiniOneRec}) and our 5-domain MoEs validate end-to-end training, leaving a multi-billion end-to-end recommendation MoE for future work. (2) \texttt{bi\_linear} adds $\sim$5\% overhead on Dense \texttt{full}, yet pruned Dense models remain 21.8\%--31.0\% faster than non-invariant cuBLAS \texttt{full}. (3) $BS=1$ gains are bandwidth-bound (+1.6\%--4.5\%). (4) Offline logs require online A/B validation before deployment.
+\textbf{Limitations.} (1) \textsc{CausalJudge} currently runs in unoptimized FP32 PyTorch ($0.22$--$0.49$\,ms/layer on $L_{14}$--$L_{15}$); BF16 Triton fusion is straightforward deployment engineering. (2) At $BS=1$, strict display funnels on \textsc{OLMoE-6.9B-Rec} save modest wall-clock (+0.1\% vs.\ +5.9\%--12.2\% pool/ultra) due to fixed launch floors; gains peak at $BS=4$--$8$ (+13.9\%--22.1\%). (3) Offline logs require online A/B validation before rollout.
 
 \section*{Impact Statement}
-This paper improves the inference efficiency and determinism of generative recommender systems. Reducing GPU compute per request lowers serving energy consumption and carbon footprint for large-scale recommendation platforms, while batch-size-invariant execution improves auditability and fairness by ensuring a user's recommendations cannot silently change based on concurrent server traffic. As with any recommendation system, deployment should be paired with standard safeguards against feedback loops and bias amplification.
+This paper advances the efficiency and determinism of MoE and Dense generative recommenders. Lowering GPU HBM traffic and compute per request reduces serving energy consumption at scale, while batch-size-invariant execution guarantees that a user's recommendations cannot silently flip due to concurrent server traffic, aiding auditability and fairness. Production deployments should remain paired with standard safeguards against feedback loops and bias amplification.
 
 \bibliography{references}
 \bibliographystyle{icml2027}
@@ -382,69 +388,95 @@ This paper improves the inference efficiency and determinism of generative recom
 \section{Proofs of Theoretical Results}
 \label{app:proofs}
 
-\begin{proof}[Proof of Proposition~\ref{prop:cutset}]
-For any item $i \in \mathcal{I}$ and any cutoff $j \in \{1, \dots, K\}$, item $i$ belongs to the symmetric difference $T_j \triangle T'_j$ if and only if $j$ lies strictly between the two truncated ranks $\min(r_i, r'_i)$ and $\max(r_i, r'_i)$, i.e., $\min(r_i, r'_i) \le j < \max(r_i, r'_i)$. Summing $w_j \1[i \in T_j \triangle T'_j]$ over $j=1,\dots,K$ and $i \in \mathcal{I}$ and exchanging the order of summation yields
+\begin{proof}[Proof of Proposition~\ref{prop:jac}]
+Let $x'_b = x_b + \sum_{j=1}^k \Delta h_{b,j}$ be the full post-MLP residual state at layer $\ell$ on branch $b$, and $x'_{b,-r} = x'_b - \Delta h_{b,r}$ the state after dropping routed slot $r$ (expert $e = e_{b,r}$ with update $\Delta h_{b,r} = w_{b,r} f_e(u_b)$). By first-order Taylor expansion of the smooth continuation score $s_{\text{best}}(\cdot)$ around $x'_b$ (away from tie measure-zero boundaries),
 \[
-\sum_{j=1}^K w_j |T_j \triangle T'_j|
-= \sum_{i \in \mathcal{I}} \sum_{j = \min(r_i, r'_i)}^{\max(r_i, r'_i) - 1} w_j
-= \sum_{i \in \mathcal{I}} \left| \sum_{j < r_i} w_j - \sum_{j < r'_i} w_j \right|. \qedhere
+\Delta s_{b,r} = s_{\text{best}}(x'_{b,-r}) - s_{\text{best}}(x'_b)
+= -\nabla_{x'_b} s_{\text{best}}(x'_b)^\top \Delta h_{b,r} + \mathcal{O}(\|\Delta h_{b,r}\|_2^2).
 \]
+Taking absolute values and expanding the Euclidean inner product gives
+\[
+\bigl|\nabla_{x'_b} s_{\text{best}}^\top \Delta h_{b,r}\bigr|
+= w_{b,r}\,\|f_e(u_b)\|_2\,\|\nabla_{x'_b} s_{\text{best}}\|_2\,\bigl|\cos(\nabla_{x'_b} s_{\text{best}}, f_e(u_b))\bigr|.
+\]
+In particular, when $\nabla_{x'_b} s_{\text{best}}$ and $f_e(u_b)$ are nearly orthogonal, an expert with large gate $w_{b,r}$ and large layer-output norm $\|\Delta h_{b,r}\|_2$ induces negligible change in $s_{\text{best}}$. Conversely, changing the Top-$K$ membership of branch $b$'s best item requires crossing the $K$-th threshold $\theta_K$, which cannot occur if $|\Delta s_{b,r}| < |s_{\text{best}}(x'_b) - \theta_K|$ (holding other branches fixed).
 \end{proof}
 
 \begin{proof}[Proof of Theorem~\ref{thm:sandwich}]
-Let $S = \{i : s_i > t\}$ and $S' = \{i : s'_i > t\}$ (breaking ties by the shared deterministic key), so $|S| = m$, $|S \setminus S'| = A$, $|S' \setminus S| = B$, and $|S \triangle S'| = A + B$, while $|S'| = m - A + B$. Because $T_K$ consists of the top $K$ items under the full scores, $T_K$ and $S$ are nested, hence $|T_K \triangle S| = |m - K|$. Similarly, $|T'_K \triangle S'| = |m - A + B - K|$. By the triangle inequality on the symmetric difference metric $d(U, V) = |U \triangle V|$,
+Let $S = \{i : s_i > t\}$ and $S' = \{i : s'_i > t\}$ under the shared deterministic tie key, so $|S| = m$, $|S \setminus S'| = A$, $|S' \setminus S| = B$, $|S \triangle S'| = A + B$, and $|S'| = m - A + B$. Because $T_K$ consists of the top $K$ full-model items, $T_K$ and $S$ are nested, giving $|T_K \triangle S| = |m - K|$ and $|T'_K \triangle S'| = |m - A + B - K|$. By the triangle inequality on $d(U,V)=|U \triangle V|$,
 \[
-d(T_K, T'_K) \le d(T_K, S) + d(S, S') + d(S', T'_K) = |m - K| + (A + B) + |m - K - (A - B)|.
+\begin{aligned}
+2 L_K = d(T_K, T'_K) &\le d(T_K, S) + d(S, S') + d(S', T'_K) \\
+&= |m-K| + (A+B) + |m-K-(A-B)| \le 2\max(A,B) + 2|m-K|.
+\end{aligned}
 \]
-Since $|m - K - (A - B)| \le |m - K| + |A - B|$ and $(A + B) + |A - B| = 2\max(A, B)$, we obtain $2 L_K = d(T_K, T'_K) \le 2\max(A, B) + 2|m - K|$. Conversely, $d(S, S') \le d(S, T_K) + d(T_K, T'_K) + d(T'_K, S')$ gives
-\[
-2 L_K \ge (A + B) - |m - K| - |m - K - (A - B)| \ge (A + B) - |A - B| - 2|m - K| = 2\min(A, B) - 2|m - K|.
-\]
-Dividing both inequalities by 2 and clamping to $[0, K]$ yields~\eqref{eq:sandwich}.
+Similarly, $d(S, S') \le d(S, T_K) + d(T_K, T'_K) + d(T'_K, S')$ yields $2 L_K \ge 2\min(A,B) - 2|m-K|$. Dividing by 2 and clamping to $[0, K]$ proves~\eqref{eq:sandwich}.
 \end{proof}
 
 \begin{proof}[Proof of Theorem~\ref{thm:elim}]
-Let $U = \bigcup_{b \notin P} C_b$ be the surviving candidate pool ($|U| \ge K$). For every $i \in U$, its score $s'_i = s_i$ and deterministic tie key are unchanged; for every $i \notin U$, $s'_i = -\infty$.
-(1) Take $t$ to be the $K$-th full-model score $\theta$ (with tie key). Every surviving winner $i \in T_K \cap U$ still strictly dominates every non-winner $j \in U \setminus T_K$ under the unchanged scores and tie keys; since $|U| \ge K$, every surviving winner $i \in T_K \cap U$ remains in $T'_K$. Conversely, no eliminated item $i \in T_K \setminus U$ can appear in $T'_K$. Hence $T_K \cap T'_K = T_K \cap U$, so $L_K(P) = |T_K \setminus U| = \sum_{b \in P} |T_K \cap C_b| = \sum_{b \in P} N_b(K)$ and $B \equiv 0$.
-(2) If $L_K(P) = 0$, then $T_K \subseteq U$, so $T'_K = T_K$ as sets, and because all scores and tie keys on $T_K$ are unchanged, the induced total order is identical ($T' = T$).
-(3) By linearity of expectation (requiring no independence across branches), $\E[|T_K \cap T'_K| \mid x] = \sum_{b \notin P} \E[N_b(K) \mid x]$, maximized for $|P| = B - m$ by keeping the $m$ branches with largest $\E[N_b(K) \mid x]$. For exact order, $\Prob(T = T' \mid x) = \Prob(\forall b \in P, N_b(K) = 0 \mid x)$; under conditional independence, $\log \Prob(T = T' \mid x) = \sum_{b \in P} \log(1 - p_b(K))$, maximized by keeping the $m$ branches with largest $p_b(K)$.
-(4) Applying Theorem~\ref{thm:sandwich} at $t = \theta$ ($m=K$) for single-branch substitution on branch $b$: under elimination, $A = N_b(K)$ and $B = 0$, giving $L_{\text{elim}} = N_b(K)$; under skipping, $A = N_b(K) - \Surv(b)$ and $B = \Intr(b)$ (with exact loss at least $N_b(K) - \Surv(b) + \Intr(b)$ whenever displaced winners are distinct from surviving incumbents of $b$). Taking expectations yields the dominance condition $\E[\Intr(b)] > \E[\Surv(b)]$.
+Let $U = \bigcup_{b \notin P} C_b$ ($|U| \ge K$). For every $i \in U$, $s'_i = s_i$ and the tie key is unchanged; for $i \notin U$, $s'_i = -\infty$.
+(1) At $t = \theta_K$, every surviving winner $i \in T_K \cap U$ still strictly dominates every non-winner $j \in U \setminus T_K$; since $|U| \ge K$, $T_K \cap T'_K = T_K \cap U$, so $B \equiv 0$ and $L_K(P) = |T_K \setminus U| = \sum_{b \in P} N_b(K)$.
+(2) If $L_K(P) = 0$, then $T_K \subseteq U$, so $T'_K = T_K$ as sets, and unchanged scores and tie keys preserve the exact order ($T' = T$).
+(3) By linearity of expectation (no branch independence needed), $\E[|T_K \cap T'_K| \mid x] = \sum_{b \notin P} \E[N_b(K)\mid x]$, maximized for $|P| = B-m$ by keeping the $m$ branches with highest $\E[N_b(K)\mid x]$. Under conditional independence of miss events, $\log \Prob(T=T'\mid x) = \sum_{b \in P} \log(1 - p_b(K))$, maximized by keeping the $m$ branches with highest $p_b(K)$.
+(4) Applying Theorem~\ref{thm:sandwich} at $t=\theta_K$ ($m=K$) for single-branch substitution on $b$: elimination gives $L_{\text{elim}} = N_b(K)$ ($B=0$), whereas skipping gives $A = N_b(K) - \Surv(b)$ and $B = \Intr(b)$ (net loss change $\Intr(b) - \Surv(b)$ whenever displaced winners are distinct from surviving incumbents of $b$). Taking expectations yields $\E[\Intr(b)] > \E[\Surv(b)]$.
 \end{proof}
 
 \begin{proof}[Proof of Proposition~\ref{prop:cert}]
-Since every continuation log-probability satisfies $\log p \le 0$, every descendant $i \in C_b$ satisfies $s_i \le s_b$. If $s_b < t_K$, then $s_i < t_K$ for all $i \in C_b$, so no item in $C_b$ can surpass or tie the $K$ already-evaluated items with score $\ge t_K$. Completing only branches with $s_b \ge t_K$ can only raise $t_K$, preserving both $T_K$ and its exact ordering.
+Since continuation log-probabilities are $\le 0$, every descendant $i \in C_b$ satisfies $s_i \le s_b$. If $s_b < t_K$, then $s_i < t_K$ for all $i \in C_b$, so no item in $C_b$ can surpass or tie the $K$ already-evaluated items with score $\ge t_K$. Completing only branches with $s_b \ge t_K$ can only raise $t_K$, preserving $T_K$ and its exact order.
 \end{proof}
 
-\section{Reproducibility, Hyperparameters, and Extended Tables}
+\section{Extended Experimental Tables and Reproducibility Details}
 \label{app:tables}
 
-All main experiments were pre-registered before test execution and verified by an independent stdlib-only auditor checking SHA-256 digests of frozen predictors, native heads, validation grids, and protocol files, exact percentile recomputations, and zero stress-batching swaps across all 345,912 physical GPU user outputs.
+All large-batch experiments (Suite 1) were pre-registered and verified by an independent stdlib-only auditor checking SHA-256 digests of frozen predictors, validation grids, and protocol files, exact percentile recomputations, and zero stress-batching swaps across all 345,912 physical GPU user outputs. End-to-end \textsc{OLMoE-6.9B-Rec} models were fine-tuned for 3 epochs (cosine LR, AdamW, 1,284M trainable parameters: all 16 routers, all 16 attention blocks, $L_{14}$--$L_{15}$ experts, and SID embeddings/head) with best epoch selected on validation; all 16-layer funnel schedules and \textsc{CausalJudge} parameters were fitted strictly on validation \texttt{fit}/\texttt{tune} splits before a single evaluation on held-out test users.
 
 \begin{table}[h]
 \centering
-\caption{Multi-seed stability of 1-decode \textsc{PruneHead} across 3 training seeds (\texttt{41891}, \texttt{41}, \texttt{62}) at frozen \texttt{quota\_display} budgets (test set, $n=3,008$/domain).}
-\label{tab:seeds}
-\vskip 0.05in
-\small
-\begin{tabular}{llccc}
+\caption{Exact data-driven 16-layer active-expert funnel schedules $[m_0, \dots, m_{15}]$ (out of 64 experts/layer) frozen on validation \texttt{tune} for end-to-end \textsc{OLMoE-6.9B-Rec}. Early layers remain wide (48--56) to preserve user diversity, while middle-to-late ranking layers collapse sharply (e.g., $L_8 = 12$--$16$, $L_{14} = 12$--$20$).}
+\label{tab:funnels}
+\vskip 0.04in
+\setlength{\tabcolsep}{4.0pt}
+\scriptsize
+\begin{tabular}{llcl}
 \toprule
-Model & Domain & Budget $(m_1, m_2)$ & Overlap@10 (\%) across 3 seeds & Exact Order (\%) across 3 seeds \\
+Domain & Schedule & Avg.\ $m$/64 & Frozen 16-Layer Cap Vector $[m_0, m_1, \dots, m_{15}]$ \\
 \midrule
-\textsc{Qwen3-1.7B} & Baby   & $(22, 20)$ & 99.61 / 99.60 / 99.60 & 96.24 / 96.14 / 96.08 \\
-\textsc{Qwen3-1.7B} & Sports & $(22, 18)$ & 99.66 / 99.65 / 99.65 & 96.68 / 96.54 / 96.51 \\
-\textsc{Qwen3-1.7B} & ML1M   & $(22, 22)$ & 99.54 / 99.55 / 99.52 & 95.64 / 95.68 / 95.41 \\
-\textsc{OLMoE-6.9B} & Baby   & $(24, 22)$ & 99.71 / 99.71 / 99.71 & 97.27 / 97.24 / 97.21 \\
-\textsc{OLMoE-6.9B} & Sports & $(28, 22)$ & 99.68 / 99.65 / 99.69 & 96.87 / 96.58 / 97.01 \\
-\textsc{OLMoE-6.9B} & ML1M   & $(22, 26)$ & 99.61 / 99.62 / 99.61 & 96.38 / 96.38 / 96.24 \\
+Office & \texttt{funnel\_display} ($\alpha=0.997$) & 33.8 & \texttt{[48,56,48,36,36,28,48,40,16,28,20,32,32,36,16,20]} \\
+Office & \texttt{funnel\_pool} ($\alpha=0.980$) & 27.2 & \texttt{[48,48,48,28,28,20,40,32,12,20,12,24,20,24,16,16]} \\
+Industrial & \texttt{funnel\_display} ($\alpha=0.997$) & 34.8 & \texttt{[48,56,56,36,48,28,48,32,12,24,28,20,28,48,20,24]} \\
+Industrial & \texttt{funnel\_pool} ($\alpha=0.980$) & 27.5 & \texttt{[48,48,48,28,36,20,36,24,12,16,20,12,20,40,12,20]} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \begin{table}[h]
 \centering
-\caption{Complete Candidate-Pool ($\ge 98.0\%$ overlap) physical A100 results ($BS=64$, $n=3,008$ test users/domain). Every configuration passes with \textbf{0/3,008} stress-batching swaps.}
+\caption{All-layer within-token 8-slot causal X-ray on frozen \textsc{OLMoE-6.9B} (Baby / Sports / ML1M, $>2,050$ Top-10 branch tokens/domain) and end-to-end router-trained \textsc{OLMoE-6.9B-Rec} (Office / Industrial, $L_{15}$). Lower-gate slots beat $r=0$ across every layer.}
+\label{tab:xray_full}
+\vskip 0.04in
+\setlength{\tabcolsep}{3.5pt}
+\scriptsize
+\begin{tabular}{llccccc}
+\toprule
+Backbone (Domains) & Layer & $\rho_{\text{router}}$ & $\rho_{\text{norm}}$ (\textsc{CASE}) & $\rho_{\text{jac}}$ (Readout) & Lower-Gate $> r_0$ & Bot-4 $> r_0$ \\
+\midrule
+Frozen \textsc{OLMoE} (B/S/M) & $L_0$ & .283/.286/.294 & .313/.311/.319 & .229/.239/.244 & 67.7/66.8/66.5\% & 50.3/50.1/48.7\% \\
+Frozen \textsc{OLMoE} (B/S/M) & $L_4$ & .214/.221/.223 & .264/.263/.271 & .222/.253/.217 & 67.0/67.6/67.9\% & 53.9/55.1/55.1\% \\
+Frozen \textsc{OLMoE} (B/S/M) & $L_8$ & .319/.300/.293 & .361/.348/.346 & .372/.346/.347 & 66.5/68.3/66.5\% & 48.3/49.7/49.2\% \\
+Frozen \textsc{OLMoE} (B/S/M) & $L_{12}$ & .350/.373/.366 & .427/.429/.448 & .578/.604/.588 & 65.9/61.7/57.6\% & 45.3/42.5/40.5\% \\
+Frozen \textsc{OLMoE} (B/S/M) & $L_{14}$ & .429/.413/.389 & .472/.465/.446 & .755/.751/.722 & 61.5/60.8/65.6\% & 36.9/39.3/41.3\% \\
+Frozen \textsc{OLMoE} (B/S/M) & $L_{15}$ & .318/.360/.339 & .400/.417/.396 & \textbf{.956/.941/.919} & 62.2/62.5/65.3\% & 45.9/43.4/46.0\% \\
+\midrule
+E2E \textsc{OLMoE-Rec} (Off/Ind) & $L_{15}$ & .590 / .518 & .611 / .533 & \textbf{.751 / .719} & 39.7 / 37.6\% & 19.2 / 18.9\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Complete Candidate-Pool ($\ge 98.0\%$ overlap) large-batch physical A100 results ($BS=64$, $n=3,008$ test users/domain). Every configuration passes with \textbf{0/3,008} stress-batching swaps.}
 \label{tab:pool}
-\vskip 0.05in
+\vskip 0.04in
 \setlength{\tabcolsep}{4.0pt}
 \footnotesize
 \begin{tabular}{llcccccc}
@@ -457,6 +489,26 @@ Model & Dom. & Schedule & Cap & Overlap (\%) & Exact Order (\%) & P95 (ms) & P95
 \textsc{OLMoE-6.9B} & Baby   & \texttt{quota} / \texttt{thresh} & 38.0 / 37.8 & 98.73 / 98.61 & 88.20 / 87.37 & 112.2 / 114.7 & \textbf{+25.69} / +24.01 \\
 \textsc{OLMoE-6.9B} & Sports & \texttt{quota} / \texttt{thresh} & 40.0 / 38.3 & 98.58 / 98.69 & 86.64 / 87.60 & 115.2 / 115.7 & \textbf{+23.87} / +23.52 \\
 \textsc{OLMoE-6.9B} & ML1M   & \texttt{quota} / \texttt{thresh} & 38.0 / 36.6 & 98.41 / 98.76 & 86.17 / 88.36 & 111.8 / 112.1 & \textbf{+25.12} / +24.91 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Multi-seed stability of 1-decode \textsc{PruneHead} across 3 training seeds (\texttt{41891}, \texttt{41}, \texttt{62}) at frozen \texttt{quota\_display} budgets (test set, $n=3,008$/domain).}
+\label{tab:seeds}
+\vskip 0.04in
+\footnotesize
+\begin{tabular}{llccc}
+\toprule
+Model & Domain & Budget $(m_1, m_2)$ & Overlap@10 (\%) across 3 seeds & Exact Order (\%) across 3 seeds \\
+\midrule
+\textsc{Qwen3-1.7B} & Baby   & $(22, 20)$ & 99.61 / 99.60 / 99.60 & 96.24 / 96.14 / 96.08 \\
+\textsc{Qwen3-1.7B} & Sports & $(22, 18)$ & 99.66 / 99.65 / 99.65 & 96.68 / 96.54 / 96.51 \\
+\textsc{Qwen3-1.7B} & ML1M   & $(22, 22)$ & 99.54 / 99.55 / 99.52 & 95.64 / 95.68 / 95.41 \\
+\textsc{OLMoE-6.9B} & Baby   & $(24, 22)$ & 99.71 / 99.71 / 99.71 & 97.27 / 97.24 / 97.21 \\
+\textsc{OLMoE-6.9B} & Sports & $(28, 22)$ & 99.68 / 99.65 / 99.69 & 96.87 / 96.58 / 97.01 \\
+\textsc{OLMoE-6.9B} & ML1M   & $(22, 26)$ & 99.61 / 99.62 / 99.61 & 96.38 / 96.38 / 96.24 \\
 \bottomrule
 \end{tabular}
 \end{table}
