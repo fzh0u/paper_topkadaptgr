@@ -75,27 +75,32 @@ def fig1_moe_anatomy():
     ax.set_ylim(0, 62)
     ax.legend(loc="upper right", frameon=False, fontsize=6.3)
 
-    # (b) Within-token Spearman X-ray across layers + E2E L15
+    # (b) Within-token Spearman X-ray across ALL layers on E2E OLMoE-6.9B-Rec (Off/Ind) + Frozen L15
     ax = axes[1]
-    ax.set_title("(b) Within-Token Causal Alignment ($\\rho$)")
+    ax.set_title("(b) All-Layer Causal Alignment ($\\rho$, E2E & Frozen)")
     ax.set_ylabel("Spearman $\\rho$ vs. Exact Causal Impact")
-    xl = read_csv("runs/phase7/xray_layers_sports.csv")
-    sum_off = json.loads((REPO / "runs/phase7/olmoe_rec_summary_office.json").read_text())
-    sum_ind = json.loads((REPO / "runs/phase7/olmoe_rec_summary_industrial.json").read_text())
-    pick = [r for r in xl if int(r["layer"]) in (0, 4, 8, 12, 14, 15)]
-    xs = np.arange(len(pick) + 2)
-    labels_x = [f"L{int(r['layer'])}" for r in pick] + ["E2E\nOff", "E2E\nInd"]
-    r_rout = [float(r["rho_router"]) for r in pick] + [sum_off["tok_rho_router"], sum_ind["tok_rho_router"]]
-    r_norm = [float(r["rho_norm"]) for r in pick] + [sum_off["tok_rho_norm"], sum_ind["tok_rho_norm"]]
-    r_jac = [float(r["rho_jac"]) for r in pick] + [sum_off["tok_rho_jac"], sum_ind["tok_rho_jac"]]
+    e_xo = read_csv("runs/phase7/v5_e2e_xray_layers_office.csv")
+    e_xi = read_csv("runs/phase7/v5_e2e_xray_layers_industrial.csv")
+    xl_f = read_csv("runs/phase7/xray_layers_sports.csv")
+    f_l15 = next(r for r in xl_f if int(r["layer"]) == 15)
+    ls = [0, 4, 8, 12, 14, 15]
+    xs = np.arange(len(ls) + 1)
+    labels_x = [f"E2E\nL{l}" for l in ls] + ["Froz.\nL15"]
+    def avg_e2e(key, l):
+        ro = float(next(r[key] for r in e_xo if int(r["layer"]) == l))
+        ri = float(next(r[key] for r in e_xi if int(r["layer"]) == l))
+        return 0.5 * (ro + ri)
+    r_rout = [avg_e2e("rho_router", l) for l in ls] + [float(f_l15["rho_router"])]
+    r_norm = [avg_e2e("rho_norm", l) for l in ls] + [float(f_l15["rho_norm"])]
+    r_jac = [avg_e2e("rho_jac", l) for l in ls] + [float(f_l15["rho_jac"])]
     w = 0.26
     ax.bar(xs - w, r_rout, width=w, color=GRAY, label="Router $w_r$")
     ax.bar(xs, r_norm, width=w, color=ORANGE, label="Norm $\\|\\Delta h_e\\|$ (CASE)")
     ax.bar(xs + w, r_jac, width=w, color=BLUE, label="Readout Jac. $|\\nabla_x s \\cdot \\Delta h_e|$")
     ax.axvline(5.5, color=INK, ls=":", lw=0.9)
-    ax.set_xticks(xs, labels_x, fontsize=7.6)
-    ax.set_ylim(0, 1.12)
-    ax.legend(loc="upper left", frameon=False, fontsize=7.0)
+    ax.set_xticks(xs, labels_x, fontsize=7.4)
+    ax.set_ylim(0, 1.14)
+    ax.legend(loc="upper left", frameon=False, fontsize=6.8)
 
     # (c) Pre-Expert CausalJudge vs Post-Expert CASE Norm Oracle
     ax = axes[2]
