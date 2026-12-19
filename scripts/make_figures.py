@@ -20,7 +20,7 @@ plt.rcParams.update({
     "axes.labelsize": 9.2,
     "xtick.labelsize": 8.2,
     "ytick.labelsize": 8.2,
-    "legend.fontsize": 7.8,
+    "legend.fontsize": 7.6,
     "axes.spines.top": False,
     "axes.spines.right": False,
     "axes.grid": True,
@@ -46,32 +46,34 @@ def read_csv(rel):
 
 
 def fig1_moe_anatomy():
-    """Fig 1: (a) 16-layer Ranking Funnel, (b) Within-token Router/Norm vs Jacobian X-ray,
+    """Fig 1: (a) 16-layer Ranking Funnel (+ all-6.92B-unfrozen & 10x aux-LB controls),
+    (b) Within-token Router/Norm vs Jacobian X-ray,
     (c) Pre-Expert CausalJudge vs Post-Expert CASE Norm Oracle across 5 benchmarks."""
     fig, axes = plt.subplots(1, 3, figsize=(11.4, 3.25))
     fig.subplots_adjust(left=0.048, right=0.988, top=0.86, bottom=0.20, wspace=0.26)
 
-    # (a) 16-layer Ranking Funnel
+    # (a) 16-layer Ranking Funnel + Confounder Controls
     ax = axes[0]
-    ax.set_title("(a) End-to-End 'Ranking Funnel' (64 Experts)")
+    ax.set_title("(a) Ranking Funnel & Confounder Controls")
     ax.set_xlabel("MoE Layer Index ($L_0 \\to L_{15}$)")
     ax.set_ylabel("Effective Experts $\\exp(H)$")
     layers = np.arange(16)
     f_sp = read_csv("runs/phase7/olmoe_div_sports.csv")
-    f_bb = read_csv("runs/phase7/olmoe_div_baby.csv")
     e_of = read_csv("runs/phase7/olmoe_rec_funnel_office.csv")
     e_in = read_csv("runs/phase7/olmoe_rec_funnel_industrial.csv")
-    ax.plot(layers, [float(r["eff_global"]) for r in f_sp], "o--", color=GRAY, lw=1.4, ms=3.2, label="Frozen OLMoE (Sports)")
-    ax.plot(layers, [float(r["eff_global"]) for r in f_bb], "s--", color="#adb5bd", lw=1.2, ms=2.8, label="Frozen OLMoE (Baby)")
-    ax.plot(layers, [float(r["eff_global"]) for r in e_of], "o-", color=BLUE, lw=2.0, ms=4.2, label="E2E OLMoE-Rec (Office)")
-    ax.plot(layers, [float(r["eff_global"]) for r in e_in], "s-", color=TEAL, lw=2.0, ms=4.2, label="E2E OLMoE-Rec (Ind.)")
-    ax.axvspan(-0.4, 2.4, color=ORANGE, alpha=0.09)
-    ax.axvspan(7.5, 15.4, color=TEAL, alpha=0.07)
-    ax.text(1.0, 51.5, "User-\nDiverse", ha="center", fontsize=7.2, color=ORANGE, weight="bold")
-    ax.text(11.5, 31.0, "Concentrated\nRanking Funnel", ha="center", fontsize=7.3, color=TEAL, weight="bold")
+    a_full = read_csv("runs/phase7/ablate_funnel_all16_unfrozen_office.csv")
+    a_lb = read_csv("runs/phase7/ablate_funnel_aux_010_office.csv")
+    ax.plot(layers, [float(r["eff_global"]) for r in f_sp], "o--", color=GRAY, lw=1.4, ms=3.0, label="Frozen OLMoE (Sports)")
+    ax.plot(layers, [float(r["eff_global"]) for r in e_of], "o-", color=BLUE, lw=1.9, ms=3.8, label="E2E Office ($\\lambda_{\\mathrm{aux}}=0.01$)")
+    ax.plot(layers, [float(r["eff_global"]) for r in e_in], "s-", color=TEAL, lw=1.7, ms=3.4, label="E2E Ind. ($\\lambda_{\\mathrm{aux}}=0.01$)")
+    ax.plot(layers, [float(r["eff_global"]) for r in a_full], "^-", color=RED, lw=1.6, ms=3.8, label="All 6.92B Unfrozen ($\\lambda=0.01$)")
+    ax.plot(layers, [float(r["eff_global"]) for r in a_lb], "d:", color=PLUM, lw=1.6, ms=3.4, label="10x Aux LB ($\\lambda_{\\mathrm{aux}}=0.10$)")
+    ax.axvspan(-0.4, 2.4, color=ORANGE, alpha=0.08)
+    ax.axvspan(4.5, 15.4, color=TEAL, alpha=0.06)
+    ax.text(1.0, 52.0, "User-\nDiverse", ha="center", fontsize=6.9, color=ORANGE, weight="bold")
     ax.set_xticks([0, 3, 6, 9, 12, 15])
-    ax.set_ylim(0, 60)
-    ax.legend(loc="upper right", frameon=False, fontsize=6.9)
+    ax.set_ylim(0, 62)
+    ax.legend(loc="upper right", frameon=False, fontsize=6.3)
 
     # (b) Within-token Spearman X-ray across layers + E2E L15
     ax = axes[1]
@@ -80,7 +82,6 @@ def fig1_moe_anatomy():
     xl = read_csv("runs/phase7/xray_layers_sports.csv")
     sum_off = json.loads((REPO / "runs/phase7/olmoe_rec_summary_office.json").read_text())
     sum_ind = json.loads((REPO / "runs/phase7/olmoe_rec_summary_industrial.json").read_text())
-    # Select representative layers for visual clarity
     pick = [r for r in xl if int(r["layer"]) in (0, 4, 8, 12, 14, 15)]
     xs = np.arange(len(pick) + 2)
     labels_x = [f"L{int(r['layer'])}" for r in pick] + ["E2E\nOff", "E2E\nInd"]
@@ -142,16 +143,15 @@ def fig2_two_regime_roofline():
     fig, axes = plt.subplots(1, 2, figsize=(11.2, 3.25))
     fig.subplots_adjust(left=0.055, right=0.985, top=0.86, bottom=0.19, wspace=0.25)
 
-    # (a) Two-Regime MoE Roofline
     ax = axes[0]
-    ax.set_title("(a) Two-Regime MoE Roofline on A100 (Step 3, CUDA Graphs)")
+    ax.set_title("(a) Two-Regime MoE Roofline (Step-3 Microbench, A100)")
     ax.set_xlabel("Serving Batch Size ($BS$)")
-    ax.set_ylabel("A100 P50 Speedup (%)")
+    ax.set_ylabel("Step-3 A100 P50 Speedup (%)")
     bss = [1, 4, 8, 16, 32, 64]
     def get_s(mode):
         return [float(next(r["speed_p50"] for r in bm if int(r["batch"]) == b and r["mode"] == mode)) for b in bss]
     ax.axvspan(0.85, 14.5, color=TEAL, alpha=0.07)
-    ax.axvspan(17.5, 75.0, color=BLUE, alpha=0.07)
+    ax.axvspan(17.5, 78.0, color=BLUE, alpha=0.07)
     ax.text(3.2, 38.8, "HBM Weight-BW Regime\n(Expert Capping Dominates)", ha="center", fontsize=7.3, color=TEAL, weight="bold")
     ax.text(35.0, 38.8, "Compute Regime\n(Branch Elim. Dominates)", ha="center", fontsize=7.3, color=BLUE, weight="bold")
     ax.plot(bss, get_s("cap_24"), "o-", color=TEAL, lw=2.1, ms=4.8, label="Internal Expert Cap ($m=24/64$)")
@@ -164,7 +164,6 @@ def fig2_two_regime_roofline():
     ax.set_ylim(0, 55)
     ax.legend(loc="upper center", ncol=2, frameon=False, fontsize=7.1)
 
-    # (b) False-Positive Outsider Intrusion vs Rescued Incumbents
     ax = axes[1]
     ax.set_title("(b) Why Skipping Fails on Outsiders: Intruders vs. Rescued")
     ax.set_xlabel("Skipped Final Layers ($L$) vs. Full Elimination")
@@ -220,7 +219,6 @@ def fig3_large_batch_main():
     fig, axes = plt.subplots(1, 2, figsize=(11.2, 3.25))
     fig.subplots_adjust(left=0.055, right=0.985, top=0.85, bottom=0.20, wspace=0.24)
 
-    # (a) Main Display Speedups
     ax = axes[0]
     ax.set_title("(a) Large-Batch ($BS=64$) Display Fidelity P95 Speedup")
     ax.set_ylabel("End-to-End A100 P95 Speedup (%)")
@@ -239,7 +237,6 @@ def fig3_large_batch_main():
     ax.set_ylim(-4.5, 42.0)
     ax.legend(loc="upper right", ncol=2, frameon=False, fontsize=7.2)
 
-    # (b) BF16 Split-K Drift Trap
     ax = axes[1]
     ax.set_title("(b) BF16 Split-K Drift Trap in Ragged Execution")
     ax.set_ylabel("Top-10 Exact-Order Match (%)")
@@ -269,43 +266,42 @@ def fig3_large_batch_main():
 
 
 def fig4_e2e_rec():
-    """Fig 4: (a) End-to-End OLMoE-6.9B-Rec Frozen Funnel A100 Speedups (Zero Branches Cut),
+    """Fig 4: (a) End-to-End OLMoE-6.9B-Rec Overhead-Included Unified Regime 1+2 Roofline (BS=1..64),
     (b) End-to-End 5-Step MiniOneRec (Qwen2-1.5B, BS=32) A100 P95 Speedups."""
-    e_off = read_csv("runs/phase7/e2e_cf_bench_office.csv")
-    e_ind = read_csv("runs/phase7/e2e_cf_bench_industrial.csv")
-    u_off = read_csv("runs/phase7/olmoe_rec_bench_office.csv")
+    u_off = read_csv("runs/phase7/e2e_unified_bench_office.csv")
+    u_ind = read_csv("runs/phase7/e2e_unified_bench_industrial.csv")
 
     off5 = {r["tag"]: r for r in read_csv("runs/phase6/mini5_results_office.csv")}
     ind5 = {r["tag"]: r for r in read_csv("runs/phase6/mini5_results_industrial.csv")}
 
-    fig, axes = plt.subplots(1, 2, figsize=(11.2, 3.2))
+    fig, axes = plt.subplots(1, 2, figsize=(11.2, 3.25))
     fig.subplots_adjust(left=0.055, right=0.985, top=0.85, bottom=0.20, wspace=0.24)
 
-    # (a) E2E OLMoE-6.9B-Rec Funnel Speedups
+    # (a) Overhead-Included Unified E2E OLMoE-6.9B-Rec (BF16 CausalJudge + PruneHead INSIDE CUDA Graph)
     ax = axes[0]
-    ax.set_title("(a) End-to-End OLMoE-6.9B-Rec Funnels (Zero Branches Cut)")
+    ax.set_title("(a) E2E OLMoE-6.9B-Rec Unified (BF16 CJ In-Graph)")
     ax.set_xlabel("Serving Batch Size ($BS$)")
-    ax.set_ylabel("A100 P50 Speedup (%)")
-    bss = [1, 4, 8, 16]
-    def gsp(rows, sched):
-        return [float(next(r["speed_p50"] for r in rows if int(r["batch"]) == b and r["schedule"] == sched)) for b in bss]
-    xb = np.arange(len(bss))
-    w = 0.21
-    ax.bar(xb - 1.5 * w, gsp(e_off, "frozen_display"), width=w, color=BLUE, alpha=0.55, label="Office Display (avg 33.8/64)")
-    ax.bar(xb - 0.5 * w, gsp(e_off, "frozen_pool"), width=w, color=BLUE, label="Office Pool (avg 27.2/64)")
-    ax.bar(xb + 0.5 * w, gsp(e_ind, "frozen_pool"), width=w, color=TEAL, label="Industrial Pool (avg 27.5/64)")
-    ax.bar(xb + 1.5 * w, gsp(u_off, "funnel_ultra"), width=w, color=ORANGE, label="Office Ultra Funnel (avg 22.0/64)")
-    for xi, vp, vu in zip(xb, gsp(e_off, "frozen_pool"), gsp(u_off, "funnel_ultra")):
-        ax.text(xi - 0.5 * w, vp + 0.5, f"{vp:.1f}", ha="center", fontsize=6.9, color=BLUE, weight="bold")
-        ax.text(xi + 1.5 * w, vu + 0.5, f"{vu:.1f}", ha="center", fontsize=6.9, color=ORANGE, weight="bold")
-    ax.set_xticks(xb, [f"$BS={b}$" for b in bss])
-    ax.set_ylim(0, 29.0)
-    ax.legend(loc="upper right", ncol=2, frameon=False, fontsize=6.9)
+    ax.set_ylabel("Step-3 A100 P50 Speedup (%)")
+    bss = [1, 4, 8, 16, 32, 64]
+    def gs(rows, mode):
+        return [float(next(r["speed_p50"] for r in rows if int(r["batch"]) == b and r["mode"] == mode)) for b in bss]
+    ax.plot(bss, gs(u_off, "pool_funnel_bf16_cj"), "o:", color=ORANGE, lw=1.7, ms=4.2, label="Office Pool Funnel (BF16 CJ)")
+    ax.plot(bss, gs(u_off, "ultra_funnel_bf16_cj"), "s:", color=RED, lw=1.6, ms=4.0, label="Office Ultra Funnel (BF16 CJ)")
+    ax.plot(bss, gs(u_off, "unified_disp_bf16_cj"), "o-", color=BLUE, lw=2.0, ms=4.6, label="Office Unified Display (97.2% ord)")
+    ax.plot(bss, gs(u_off, "unified_pool_bf16_cj"), "^-", color=PLUM, lw=2.1, ms=5.0, label="Office Unified Pool (99.1% ov)")
+    ax.plot(bss, gs(u_ind, "unified_pool_bf16_cj"), "d--", color=TEAL, lw=1.9, ms=4.5, label="Ind. Unified Pool (98.7% ov)")
+    ax.set_xscale("log", base=2)
+    ax.set_xticks(bss, [str(b) for b in bss])
+    ax.set_ylim(-2, 58)
+    ax.axhline(0, color=INK, lw=0.7)
+    ax.text(64, 52.8, "+51.1%", ha="right", fontsize=7.3, color=PLUM, weight="bold")
+    ax.text(64, 46.2, "+44.8%", ha="right", fontsize=7.0, color=TEAL, weight="bold")
+    ax.legend(loc="upper left", frameon=False, fontsize=6.5)
 
     # (b) End-to-End 5-Step MiniOneRec
     ax = axes[1]
     ax.set_title("(b) End-to-End 5-Step MiniOneRec (Qwen2-1.5B, $BS=32$)")
-    ax.set_ylabel("A100 P95 Speedup (%)")
+    ax.set_ylabel("5-Step A100 P95 Speedup (%)")
     tags = [
         ("rank5_display", "Parent\n(Disp.)"),
         ("quota5_display", "Quota\n(Disp.)"),
