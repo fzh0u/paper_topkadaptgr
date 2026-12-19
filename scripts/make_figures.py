@@ -266,10 +266,10 @@ def fig3_large_batch_main():
 
 
 def fig4_e2e_rec():
-    """Fig 4: (a) End-to-End OLMoE-6.9B-Rec Overhead-Included Unified Regime 1+2 Roofline (BS=1..64),
+    """Fig 4: (a) TRUE FULL 3-Step End-to-End (Prefill+S1+S2+S3+Top10) OLMoE-6.9B-Rec A100 Speedups (BS=1..64),
     (b) End-to-End 5-Step MiniOneRec (Qwen2-1.5B, BS=32) A100 P95 Speedups."""
-    u_off = read_csv("runs/phase7/e2e_unified_bench_office.csv")
-    u_ind = read_csv("runs/phase7/e2e_unified_bench_industrial.csv")
+    f_off = read_csv("runs/phase7/e2e_full3step_bench_office.csv")
+    f_ind = read_csv("runs/phase7/e2e_full3step_bench_industrial.csv")
 
     off5 = {r["tag"]: r for r in read_csv("runs/phase6/mini5_results_office.csv")}
     ind5 = {r["tag"]: r for r in read_csv("runs/phase6/mini5_results_industrial.csv")}
@@ -277,26 +277,30 @@ def fig4_e2e_rec():
     fig, axes = plt.subplots(1, 2, figsize=(11.2, 3.25))
     fig.subplots_adjust(left=0.055, right=0.985, top=0.85, bottom=0.20, wspace=0.24)
 
-    # (a) Overhead-Included Unified E2E OLMoE-6.9B-Rec (BF16 CausalJudge + PruneHead INSIDE CUDA Graph)
+    # (a) TRUE FULL 3-Step End-to-End (Prefill + Step 1 + Step 2 + Step 3 + Top-10 Sort!)
     ax = axes[0]
-    ax.set_title("(a) E2E OLMoE-6.9B-Rec Unified (BF16 CJ In-Graph)")
+    ax.set_title("(a) Full E2E OLMoE-6.9B-Rec (Prefill+S1+S2+S3)")
     ax.set_xlabel("Serving Batch Size ($BS$)")
-    ax.set_ylabel("Step-3 A100 P50 Speedup (%)")
+    ax.set_ylabel("Full E2E A100 P50 Speedup (%)")
     bss = [1, 4, 8, 16, 32, 64]
     def gs(rows, mode):
         return [float(next(r["speed_p50"] for r in rows if int(r["batch"]) == b and r["mode"] == mode)) for b in bss]
-    ax.plot(bss, gs(u_off, "pool_funnel_bf16_cj"), "o:", color=ORANGE, lw=1.7, ms=4.2, label="Office Pool Funnel (BF16 CJ)")
-    ax.plot(bss, gs(u_off, "ultra_funnel_bf16_cj"), "s:", color=RED, lw=1.6, ms=4.0, label="Office Ultra Funnel (BF16 CJ)")
-    ax.plot(bss, gs(u_off, "unified_disp_bf16_cj"), "o-", color=BLUE, lw=2.0, ms=4.6, label="Office Unified Display (97.2% ord)")
-    ax.plot(bss, gs(u_off, "unified_pool_bf16_cj"), "^-", color=PLUM, lw=2.1, ms=5.0, label="Office Unified Pool (99.1% ov)")
-    ax.plot(bss, gs(u_ind, "unified_pool_bf16_cj"), "d--", color=TEAL, lw=1.9, ms=4.5, label="Ind. Unified Pool (98.7% ov)")
+    ax.plot(bss, gs(f_off, "elim_disp_e2e"), "o-", color=BLUE, lw=2.0, ms=4.6, label="Office Display (95.5% ord, $\\Delta$N=0)")
+    ax.plot(bss, gs(f_ind, "elim_disp_e2e"), "s--", color=TEAL, lw=1.9, ms=4.4, label="Ind. Display (97.7% ord, $\\Delta$N=0)")
+    ax.plot(bss, gs(f_off, "elim_pool_e2e"), "^-", color=ORANGE, lw=1.9, ms=4.6, label="Office Pool (98.7% ov)")
+    ax.plot(bss, gs(f_off, "unified_pool_e2e"), "d-", color=PLUM, lw=2.1, ms=4.8, label="Office Unified Pool (BF16 CJ+Elim.)")
+    ax.plot(bss, gs(f_ind, "unified_pool_e2e"), "d:", color=RED, lw=1.7, ms=4.2, label="Ind. Unified Pool (BF16 CJ+Elim.)")
     ax.set_xscale("log", base=2)
     ax.set_xticks(bss, [str(b) for b in bss])
-    ax.set_ylim(-2, 58)
-    ax.axhline(0, color=INK, lw=0.7)
-    ax.text(64, 52.8, "+51.1%", ha="right", fontsize=7.3, color=PLUM, weight="bold")
-    ax.text(64, 46.2, "+44.8%", ha="right", fontsize=7.0, color=TEAL, weight="bold")
-    ax.legend(loc="upper left", frameon=False, fontsize=6.5)
+    ax.set_xlim(0.85, 118)
+    ax.set_ylim(0, 41)
+    ax.annotate("+5.0pp\nvs. Elim", xy=(8, 16.3), xytext=(4.8, 22.8),
+                ha="center", fontsize=6.4, color=PLUM, weight="bold",
+                arrowprops=dict(arrowstyle="->", color=PLUM, lw=0.9))
+    ax.text(68, 33.1, "+33.1%", ha="left", va="center", fontsize=7.0, color=PLUM, weight="bold")
+    ax.text(68, 24.5, "+24.5%", ha="left", va="center", fontsize=7.0, color=BLUE, weight="bold")
+    ax.text(68, 19.9, "+19.9%", ha="left", va="center", fontsize=6.8, color=TEAL, weight="bold")
+    ax.legend(loc="upper left", frameon=False, fontsize=6.3)
 
     # (b) End-to-End 5-Step MiniOneRec
     ax = axes[1]
