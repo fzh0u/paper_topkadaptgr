@@ -154,15 +154,18 @@ def fig1_moe_anatomy():
 
 def fig2_two_regime_roofline():
     """Fig 2: (a) Two-Regime MoE Roofline across BS=1..64 on A100,
-    (b) Outsider Intrusion under Partial-Compute Skipping vs Elimination."""
+    (b) Outsider Intrusion under Partial-Compute Skipping vs Elimination,
+    (c) CausalJudge(m) vs Router-Cap(m+4) Iso-Fidelity Hardware Crossover (Real A100 Wide HBM & PCIe Offload)."""
     bm = read_csv("runs/phase7/bench_internal_moe_sports.csv")
     depth = read_csv("runs/phase6/mechanism_depth.csv")
+    wide = read_csv("runs/phase7/v8_cj_wide_hbm.csv")
+    pcie = read_csv("runs/phase7/v8_cj_pcie_offload.csv")
 
-    fig, axes = plt.subplots(1, 2, figsize=(11.2, 3.25))
-    fig.subplots_adjust(left=0.055, right=0.985, top=0.86, bottom=0.19, wspace=0.25)
+    fig, axes = plt.subplots(1, 3, figsize=(11.6, 3.25))
+    fig.subplots_adjust(left=0.048, right=0.988, top=0.85, bottom=0.20, wspace=0.26)
 
     ax = axes[0]
-    ax.set_title("(a) Two-Regime MoE Roofline (Step-3 Microbench, A100)")
+    ax.set_title("(a) Two-Regime MoE Roofline (Step 3)")
     ax.set_xlabel("Serving Batch Size ($BS$)")
     ax.set_ylabel("Step-3 A100 P50 Speedup (%)")
     bss = [1, 4, 8, 16, 32, 64]
@@ -170,22 +173,22 @@ def fig2_two_regime_roofline():
         return [float(next(r["speed_p50"] for r in bm if int(r["batch"]) == b and r["mode"] == mode)) for b in bss]
     ax.axvspan(0.85, 14.5, color=TEAL, alpha=0.07)
     ax.axvspan(17.5, 78.0, color=BLUE, alpha=0.07)
-    ax.text(3.2, 38.8, "HBM Weight-BW Regime\n(Expert Capping Dominates)", ha="center", fontsize=7.3, color=TEAL, weight="bold")
-    ax.text(35.0, 38.8, "Compute Regime\n(Branch Elim. Dominates)", ha="center", fontsize=7.3, color=BLUE, weight="bold")
-    ax.plot(bss, get_s("cap_24"), "o-", color=TEAL, lw=2.1, ms=4.8, label="Internal Expert Cap ($m=24/64$)")
-    ax.plot(bss, get_s("branch_20"), "s--", color=BLUE, lw=1.9, ms=4.8, label="External Branch Elim. ($B=20/32$)")
-    ax.plot(bss, get_s("unified_b20_cap24"), "^-", color=PLUM, lw=2.1, ms=5.0, label="Unified ($B=20$ + Cap 24)")
-    ax.plot(bss, get_s("unified_b20_k6"), "d:", color=ORANGE, lw=1.8, ms=4.5, label="Unified ($B=20$ + Keep $k=6/8$)")
+    ax.text(3.2, 38.2, "HBM BW\n(Cap Wins)", ha="center", fontsize=6.7, color=TEAL, weight="bold")
+    ax.text(36.0, 38.2, "Compute\n(Elim. Wins)", ha="center", fontsize=6.7, color=BLUE, weight="bold")
+    ax.plot(bss, get_s("cap_24"), "o-", color=TEAL, lw=1.9, ms=4.2, label="Expert Cap ($m=24$)")
+    ax.plot(bss, get_s("branch_20"), "s--", color=BLUE, lw=1.7, ms=4.2, label="Branch Elim. ($B=20$)")
+    ax.plot(bss, get_s("unified_b20_cap24"), "^-", color=PLUM, lw=1.9, ms=4.4, label="Unified ($B20+$Cap24)")
+    ax.plot(bss, get_s("unified_b20_k6"), "d:", color=ORANGE, lw=1.6, ms=4.0, label="Unified ($B20+k6$)")
     ax.set_xscale("log", base=2)
     ax.set_xticks(bss, [str(b) for b in bss])
     ax.set_xlim(0.85, 78.0)
-    ax.set_ylim(0, 55)
-    ax.legend(loc="upper center", ncol=2, frameon=False, fontsize=7.1)
+    ax.set_ylim(0, 56)
+    ax.legend(loc="upper center", ncol=2, frameon=False, fontsize=6.1)
 
     ax = axes[1]
-    ax.set_title("(b) Why Skipping Fails on Outsiders: Intruders vs. Rescued")
-    ax.set_xlabel("Skipped Final Layers ($L$) vs. Full Elimination")
-    ax.set_ylabel("Items / Request (log scale)")
+    ax.set_title("(b) Outsider Intrusion: Skip vs. Elim.")
+    ax.set_xlabel("Skipped Layers ($L$) vs. Elimination")
+    ax.set_ylabel("Items / Request (log)")
     ax.set_yscale("log")
     labels_b = ["MoE\n$L=1$", "MoE\n$L=8$", "MoE\nElim.", "Dense\n$L=1$", "Dense\n$L=14$", "Dense\nElim."]
     specs = [("moe", "skip", 1), ("moe", "skip", 8), ("moe", "prune", 16),
@@ -197,17 +200,50 @@ def fig2_two_regime_roofline():
         resc_v.append(max(int(r["rescued_inc"]) / int(r["n"]), 1e-3))
     xb = np.arange(len(labels_b))
     w = 0.36
-    ax.bar(xb - w / 2, intr_v, width=w, color=RED, alpha=0.88, label="False-positive intruders")
+    ax.bar(xb - w / 2, intr_v, width=w, color=RED, alpha=0.88, label="False-pos. intruders")
     ax.bar(xb + w / 2, resc_v, width=w, color=TEAL, alpha=0.88, label="Rescued incumbents")
-    ax.set_xticks(xb, labels_b, fontsize=7.8)
-    ax.set_ylim(5e-4, 48)
+    ax.set_xticks(xb, labels_b, fontsize=7.0)
+    ax.set_ylim(5e-4, 52)
     for i, (iv, rv) in enumerate(zip(intr_v, resc_v)):
         if specs[i][1] == "prune":
-            ax.text(xb[i], 0.0022, "0.00", ha="center", fontsize=7.5, color=INK, weight="bold")
+            ax.text(xb[i], 0.0022, "0.00", ha="center", fontsize=6.8, color=INK, weight="bold")
         else:
-            ax.text(xb[i] - w / 2, iv * 1.18, f"{iv:.2f}", ha="center", fontsize=7.2, color=RED)
-            ax.text(xb[i] + w / 2, rv * 1.18, f"{rv:.2f}", ha="center", fontsize=7.2, color=TEAL)
-    ax.legend(loc="upper left", frameon=False, fontsize=7.6)
+            ax.text(xb[i] - w / 2, iv * 1.18, f"{iv:.2f}", ha="center", fontsize=6.4, color=RED)
+            ax.text(xb[i] + w / 2, rv * 1.18, f"{rv:.2f}", ha="center", fontsize=6.4, color=TEAL)
+    ax.legend(loc="upper left", frameon=False, fontsize=6.6)
+
+    # (c) Real A100 Iso-Fidelity Hardware Crossover: CausalJudge(m) vs Router-Cap(m+4) (BS=1, 2 layers)
+    ax = axes[2]
+    ax.set_title("(c) Iso-Fidelity CausalJudge Crossover")
+    ax.set_ylabel("CJ($m$) vs. Router($m+4$) Spd. (%)")
+    ax.axhline(0, color=INK, lw=0.9)
+    cats_c = ["HBM\n1k", "HBM\n4k", "HBM\n8k", "HBM\n14k", "PCIe\n25%", "PCIe\n50%", "PCIe\n100%"]
+    def gw(dff, pair):
+        return float(next(r["cj_vs_r_p50_pct"] for r in wide if int(r["d_ff"]) == dff and int(r["bs"]) == 1 and r["pair"] == pair))
+    def gp(mf, pair):
+        return float(next(r["cj_vs_r_p50_pct"] for r in pcie if abs(float(r["miss_frac"]) - mf) < 1e-3 and int(r["bs"]) == 1 and r["pair"] == pair))
+    v16 = [gw(1024, "CJ16_vs_R20"), gw(4096, "CJ16_vs_R20"), gw(8192, "CJ16_vs_R20"), gw(14336, "CJ16_vs_R20"),
+           gp(0.25, "CJ16_vs_R20"), gp(0.50, "CJ16_vs_R20"), gp(1.0, "CJ16_vs_R20")]
+    v12 = [gw(1024, "CJ12_vs_R16"), gw(4096, "CJ12_vs_R16"), gw(8192, "CJ12_vs_R16"), gw(14336, "CJ12_vs_R16"),
+           gp(0.25, "CJ12_vs_R16"), gp(0.50, "CJ12_vs_R16"), gp(1.0, "CJ12_vs_R16")]
+    xc = np.arange(len(cats_c))
+    wc = 0.36
+    ax.axvspan(-0.5, 3.5, color=BLUE, alpha=0.05)
+    ax.axvspan(3.5, 6.5, color=ORANGE, alpha=0.07)
+    ax.axvline(3.5, color=INK, ls=":", lw=0.9)
+    ax.bar(xc - wc / 2, v16, width=wc, color=BLUE, label="CJ(16) vs. R(20)")
+    ax.bar(xc + wc / 2, v12, width=wc, color=TEAL, label="CJ(12) vs. R(16)")
+    for xi, a16, a12 in zip(xc, v16, v12):
+        best_v = a12 if abs(a12) >= abs(a16) else a16
+        if best_v > 0:
+            ax.text(xi + wc / 2, a12 + 1.5, f"+{a12:.0f}%", ha="center", fontsize=6.1, color=TEAL, weight="bold")
+        elif xi == 0:
+            ax.text(xi, min(a16, a12) - 5.5, f"{a16:.0f}%", ha="center", fontsize=6.1, color=RED)
+    ax.text(1.5, 29.0, "Resident HBM ($d_{\\mathrm{ff}}$)", ha="center", fontsize=6.3, color=BLUE, weight="bold")
+    ax.text(5.0, 29.0, "PCIe Offload (1k)", ha="center", fontsize=6.3, color=ORANGE, weight="bold")
+    ax.set_xticks(xc, cats_c, fontsize=6.7)
+    ax.set_ylim(-56, 36)
+    ax.legend(loc="lower right", frameon=False, fontsize=6.2)
 
     fig.savefig(OUT / "fig2_two_regime_roofline.pdf")
     plt.close(fig)
