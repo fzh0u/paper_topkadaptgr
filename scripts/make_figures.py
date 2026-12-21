@@ -253,6 +253,7 @@ def fig2_two_regime_roofline():
 
 def fig3_large_batch_main():
     """Fig 3: (a) Main Large-Batch A100 P95 Speedup unified vs. standard cuBLAS full (matching Table 3!)
+    comparing Skip, heuristic Parent-Rank beam shrinking, and learned PruneHead Elimination
     across E2E OLMoE-6.9B-Rec (3 domains) + Frozen Dense/MoE (6 setups),
     (b) BF16 Split-K Drift Trap before vs after bi_linear."""
     domains = ("baby", "sports", "ml1m")
@@ -263,25 +264,31 @@ def fig3_large_batch_main():
     e2e_off = read_csv("runs/phase7/v5_e2e_2step_bench_office.csv")
     e2e_ind = read_csv("runs/phase7/v5_e2e_2step_bench_industrial.csv")
     e2e_gam = json.loads((REPO / "runs/phase7/v10_games_ragged_disp_bench.json").read_text())
+    e2e_rank = read_csv("runs/phase7/v11_e2e_parent_rank_bench.csv")
     e2e_disp = [
         float(next(r["vs_cublas"] for r in e2e_off if r["mode"] == "bi_display")),
         float(next(r["vs_cublas"] for r in e2e_ind if r["mode"] == "bi_display")),
         float(e2e_gam["spd_vs_cublas_p95"]),
     ]
+    e2e_prank = [
+        float(next(r["vs_cublas"] for r in e2e_rank if r["domain"] == d and r["mode"] == "rank_disp"))
+        for d in ("office", "industrial", "games")
+    ]
 
     # Unified vs. cuBLAS full speedups for 6 frozen Dense/MoE setups (exact match to Table 3!)
-    p5_skip, p6_quota_cb, p6_rag_cb = [], [], []
+    p5_skip, p6_rank_cb, p6_best_cb = [], [], []
     for kind in ("dense", "moe"):
         for dom in domains:
             r5 = read_csv(f"runs/phase5/results_{kind}_{dom}.csv")
             r6 = read_csv(f"runs/phase6/results_{kind}_{dom}.csv")
             cb_p95 = float(next(r["p95"] for r in r5 if r["method"] == "full"))
             p5_skip.append(float(next(r["speed"] for r in r5 if r["method"] == "threshold")))
+            rk_p95 = float(next(r["p95"] for r in r6 if r["tag"] == "rank_display"))
             qt_p95 = float(next(r["p95"] for r in r6 if r["tag"] == "quota_display"))
             rg_tag = "threshold_display" if (kind == "moe" and dom == "baby") else "mass_display"
             rg_p95 = float(next(r["p95"] for r in r6 if r["tag"] == rg_tag))
-            p6_quota_cb.append((1.0 - qt_p95 / cb_p95) * 100.0)
-            p6_rag_cb.append((1.0 - rg_p95 / cb_p95) * 100.0)
+            p6_rank_cb.append((1.0 - rk_p95 / cb_p95) * 100.0)
+            p6_best_cb.append(max((1.0 - qt_p95 / cb_p95) * 100.0, (1.0 - rg_p95 / cb_p95) * 100.0))
 
     unf = {(r["kind"], r["domain"], r["tag"]): r for r in read_csv("runs/phase6/unfixed_summary_all.csv")}
     fix = {(r["kind"], r["domain"], r["tag"]): r for r in read_csv("runs/phase6/summary_all.csv")}
@@ -295,23 +302,23 @@ def fig3_large_batch_main():
     ax.axhline(0, color=INK, lw=0.8)
     ax.axvline(2.5, color=INK, ls=":", lw=0.9)
     ax.axvspan(-0.5, 2.5, color=TEAL, alpha=0.06)
-    w = 0.25
-    # E2E OLMoE-6.9B-Rec bars (first 3 slots)
-    ax.bar(x9[:3], e2e_disp, width=0.52, color=TEAL, label="E2E OLMoE-6.9B-Rec Elim. (Ours)")
-    for xi, v in zip(x9[:3], e2e_disp):
-        ax.text(xi, v + 1.0, f"+{v:.1f}%", ha="center", fontsize=6.7, color=TEAL, weight="bold")
-    # 6 Frozen setups (slots 3..8) — unified vs. cuBLAS full!
+    w = 0.26
+    # E2E OLMoE-6.9B-Rec bars (first 3 slots: Parent-Rank vs. Learned PruneHead)
+    ax.bar(x9[:3] - 0.17, e2e_prank, width=0.32, color=GRAY, alpha=0.72, label="Parent-Rank Beam Shrink")
+    ax.bar(x9[:3] + 0.17, e2e_disp, width=0.32, color=TEAL, label="E2E OLMoE-Rec Elim. (Ours)")
+    for xi, vp, ve in zip(x9[:3], e2e_prank, e2e_disp):
+        ax.text(xi + 0.17, ve + 1.1, f"+{ve:.1f}%", ha="center", fontsize=6.4, color=TEAL, weight="bold")
+        if vp > 3.0:
+            ax.text(xi - 0.22, vp + 1.0, f"+{vp:.1f}", ha="center", fontsize=5.7, color=GRAY)
+    # 6 Frozen setups (slots 3..8): Skip vs. Parent-Rank vs. Learned PruneHead (Ours)
     ax.bar(x9[3:] - w, p5_skip, width=w, color=LGRAY, label="Skip FFN/Experts (Thresh.)")
-    ax.bar(x9[3:], p6_quota_cb, width=w, color=BLUE, label="Elim. Quota (Ours)")
-    ax.bar(x9[3:] + w, p6_rag_cb, width=w, color=ORANGE, label="Elim. Ragged (Ours)")
-    for xi, vq, vr in zip(x9[3:], p6_quota_cb, p6_rag_cb):
-        best_v = max(vq, vr)
-        best_x = xi if vq >= vr else xi + w
-        best_c = BLUE if vq >= vr else ORANGE
-        ax.text(best_x, best_v + 1.0, f"+{best_v:.1f}%", ha="center", fontsize=6.4, color=best_c, weight="bold")
+    ax.bar(x9[3:], p6_rank_cb, width=w, color=GRAY, alpha=0.72)
+    ax.bar(x9[3:] + w, p6_best_cb, width=w, color=BLUE, label="Frozen Elim. PruneHead (Ours)")
+    for xi, vb in zip(x9[3:], p6_best_cb):
+        ax.text(xi + w, vb + 1.1, f"+{vb:.1f}%", ha="center", fontsize=6.3, color=BLUE, weight="bold")
     ax.set_xticks(x9, labels_9, fontsize=6.9)
-    ax.set_ylim(-4.5, 48.5)
-    ax.legend(loc="upper right", ncol=2, frameon=False, fontsize=6.3)
+    ax.set_ylim(-7.5, 57.5)
+    ax.legend(loc="upper right", ncol=2, frameon=False, fontsize=6.1)
 
     ax = axes[1]
     ax.set_title("(b) BF16 Split-K Drift Trap in Ragged Execution")
