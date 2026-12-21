@@ -212,38 +212,39 @@ def fig2_two_regime_roofline():
             ax.text(xb[i] + w / 2, rv * 1.18, f"{rv:.2f}", ha="center", fontsize=6.4, color=TEAL)
     ax.legend(loc="upper left", frameon=False, fontsize=6.6)
 
-    # (c) Real A100 Iso-Fidelity Hardware Crossover: CausalJudge(m) vs Router-Cap(m+4) (BS=1, 2 layers)
+    # (c) Real Exact-OLMoE-6.9B-Rec Iso-Fidelity Crossover: Resident HBM (0% miss) vs A100 PCIe Offload (25-100% miss)
     ax = axes[2]
-    ax.set_title("(c) Iso-Fidelity CausalJudge Crossover")
+    ax.set_title("(c) Exact OLMoE Iso-Fid.: HBM vs. PCIe")
+    ax.set_xlabel("PCIe Cold-Expert Miss Rate (Exact $d_{\\mathrm{ff}}=1024$)")
     ax.set_ylabel("CJ($m$) vs. Router($m+4$) Spd. (%)")
     ax.axhline(0, color=INK, lw=0.9)
-    cats_c = ["HBM\n1k", "HBM\n4k", "HBM\n8k", "HBM\n14k", "PCIe\n25%", "PCIe\n50%", "PCIe\n100%"]
-    def gw(dff, pair):
-        return float(next(r["cj_vs_r_p50_pct"] for r in wide if int(r["d_ff"]) == dff and int(r["bs"]) == 1 and r["pair"] == pair))
-    def gp(mf, pair):
-        return float(next(r["cj_vs_r_p50_pct"] for r in pcie if abs(float(r["miss_frac"]) - mf) < 1e-3 and int(r["bs"]) == 1 and r["pair"] == pair))
-    v16 = [gw(1024, "CJ16_vs_R20"), gw(4096, "CJ16_vs_R20"), gw(8192, "CJ16_vs_R20"), gw(14336, "CJ16_vs_R20"),
-           gp(0.25, "CJ16_vs_R20"), gp(0.50, "CJ16_vs_R20"), gp(1.0, "CJ16_vs_R20")]
-    v12 = [gw(1024, "CJ12_vs_R16"), gw(4096, "CJ12_vs_R16"), gw(8192, "CJ12_vs_R16"), gw(14336, "CJ12_vs_R16"),
-           gp(0.25, "CJ12_vs_R16"), gp(0.50, "CJ12_vs_R16"), gp(1.0, "CJ12_vs_R16")]
-    xc = np.arange(len(cats_c))
-    wc = 0.36
-    ax.axvspan(-0.5, 3.5, color=BLUE, alpha=0.05)
-    ax.axvspan(3.5, 6.5, color=ORANGE, alpha=0.07)
-    ax.axvline(3.5, color=INK, ls=":", lw=0.9)
-    ax.bar(xc - wc / 2, v16, width=wc, color=BLUE, label="CJ(16) vs. R(20)")
-    ax.bar(xc + wc / 2, v12, width=wc, color=TEAL, label="CJ(12) vs. R(16)")
-    for xi, a16, a12 in zip(xc, v16, v12):
-        best_v = a12 if abs(a12) >= abs(a16) else a16
-        if best_v > 0:
-            ax.text(xi + wc / 2, a12 + 1.5, f"+{a12:.0f}%", ha="center", fontsize=6.1, color=TEAL, weight="bold")
-        elif xi == 0:
-            ax.text(xi, min(a16, a12) - 5.5, f"{a16:.0f}%", ha="center", fontsize=6.1, color=RED)
-    ax.text(1.5, 29.0, "Resident HBM ($d_{\\mathrm{ff}}$)", ha="center", fontsize=6.3, color=BLUE, weight="bold")
-    ax.text(5.0, 29.0, "PCIe Offload (1k)", ha="center", fontsize=6.3, color=ORANGE, weight="bold")
-    ax.set_xticks(xc, cats_c, fontsize=6.7)
-    ax.set_ylim(-56, 36)
-    ax.legend(loc="lower right", frameon=False, fontsize=6.2)
+    mfs = [0.0, 0.25, 0.50, 1.0]
+    xc = np.arange(len(mfs))
+    cats_c = ["0%\n(HBM)", "25%\n(PCIe)", "50%\n(PCIe)", "100%\n(PCIe)"]
+    def gp(bs_v, mf, pair):
+        return float(next(
+            r["cj_vs_r_p50_pct"] for r in pcie
+            if int(r["bs"]) == bs_v and abs(float(r["miss_frac"]) - mf) < 1e-3 and r["pair"] == pair
+        ))
+    ax.axvspan(-0.45, 0.45, color=GRAY, alpha=0.09)
+    ax.axvspan(0.45, 3.45, color=TEAL, alpha=0.07)
+    ax.axvline(0.45, color=INK, ls=":", lw=0.9)
+    ax.plot(xc, [gp(1, m, "CJ12_vs_R16") for m in mfs], "o-", color=TEAL, lw=2.0, ms=4.8, label="CJ(12) vs. R(16), $BS=1$")
+    ax.plot(xc, [gp(8, m, "CJ12_vs_R16") for m in mfs], "s--", color=TEAL, lw=1.4, ms=4.0, alpha=0.75, label="CJ(12) vs. R(16), $BS=8$")
+    ax.plot(xc, [gp(1, m, "CJ16_vs_R20") for m in mfs], "^-", color=BLUE, lw=2.0, ms=4.8, label="CJ(16) vs. R(20), $BS=1$")
+    ax.plot(xc, [gp(8, m, "CJ16_vs_R20") for m in mfs], "v--", color=BLUE, lw=1.4, ms=4.0, alpha=0.75, label="CJ(16) vs. R(20), $BS=8$")
+    for xi, mf in enumerate(mfs):
+        if xi > 0:
+            v12 = gp(1, mf, "CJ12_vs_R16")
+            v16 = gp(1, mf, "CJ16_vs_R20")
+            ax.text(xi, v12 + 2.4, f"+{v12:.1f}%", ha="center", fontsize=6.1, color=TEAL, weight="bold")
+            ax.text(xi, v16 - 5.2, f"+{v16:.1f}%", ha="center", fontsize=6.0, color=BLUE)
+    ax.text(0.0, 12.0, "Resident\nHBM:\nRouter\nWins", ha="center", fontsize=6.0, color=GRAY, weight="bold")
+    ax.text(1.95, 35.5, "A100 PCIe Offload (18.9 GB/s): CausalJudge Wins", ha="center", fontsize=6.0, color=TEAL, weight="bold")
+    ax.set_xticks(xc, cats_c, fontsize=6.9)
+    ax.set_xlim(-0.45, 3.45)
+    ax.set_ylim(-54, 43)
+    ax.legend(loc="lower right", frameon=False, fontsize=5.8)
 
     fig.savefig(OUT / "fig2_two_regime_roofline.pdf")
     plt.close(fig)
