@@ -252,49 +252,72 @@ def fig2_two_regime_roofline():
 
 
 def fig3_large_batch_main():
-    """Fig 3: (a) Main Large-Batch A100 P95 Speedup across 6 Dense/MoE setups (Display Fidelity),
+    """Fig 3: (a) Main Large-Batch A100 P95 Speedup unified vs. standard cuBLAS full (matching Table 3!)
+    across E2E OLMoE-6.9B-Rec (3 domains) + Frozen Dense/MoE (6 setups),
     (b) BF16 Split-K Drift Trap before vs after bi_linear."""
     domains = ("baby", "sports", "ml1m")
-    labels_6 = ["Dense\nBaby", "Dense\nSports", "Dense\nML1M", "MoE\nBaby", "MoE\nSports", "MoE\nML1M"]
-    x6 = np.arange(6)
+    labels_9 = ["E2E\nOff.", "E2E\nInd.", "E2E\nGam.", "Dense\nBaby", "Dense\nSports", "Dense\nML1M", "MoE\nBaby", "MoE\nSports", "MoE\nML1M"]
+    x9 = np.arange(9)
 
-    p5_skip, p6_rank, p6_quota, p6_mass = [], [], [], []
+    # E2E OLMoE-6.9B-Rec Display speedups vs. cuBLAS full (matching Table 3!)
+    e2e_off = read_csv("runs/phase7/v5_e2e_2step_bench_office.csv")
+    e2e_ind = read_csv("runs/phase7/v5_e2e_2step_bench_industrial.csv")
+    e2e_gam = json.loads((REPO / "runs/phase7/v10_games_ragged_disp_bench.json").read_text())
+    e2e_disp = [
+        float(next(r["vs_cublas"] for r in e2e_off if r["mode"] == "bi_display")),
+        float(next(r["vs_cublas"] for r in e2e_ind if r["mode"] == "bi_display")),
+        float(e2e_gam["spd_vs_cublas_p95"]),
+    ]
+
+    # Unified vs. cuBLAS full speedups for 6 frozen Dense/MoE setups (exact match to Table 3!)
+    p5_skip, p6_quota_cb, p6_rag_cb = [], [], []
     for kind in ("dense", "moe"):
         for dom in domains:
             r5 = read_csv(f"runs/phase5/results_{kind}_{dom}.csv")
             r6 = read_csv(f"runs/phase6/results_{kind}_{dom}.csv")
+            cb_p95 = float(next(r["p95"] for r in r5 if r["method"] == "full"))
             p5_skip.append(float(next(r["speed"] for r in r5 if r["method"] == "threshold")))
-            p6_rank.append(float(next(r["speed"] for r in r6 if r["tag"] == "rank_display")))
-            p6_quota.append(float(next(r["speed"] for r in r6 if r["tag"] == "quota_display")))
-            p6_mass.append(float(next(r["speed"] for r in r6 if r["tag"] == "mass_display")))
+            qt_p95 = float(next(r["p95"] for r in r6 if r["tag"] == "quota_display"))
+            rg_tag = "threshold_display" if (kind == "moe" and dom == "baby") else "mass_display"
+            rg_p95 = float(next(r["p95"] for r in r6 if r["tag"] == rg_tag))
+            p6_quota_cb.append((1.0 - qt_p95 / cb_p95) * 100.0)
+            p6_rag_cb.append((1.0 - rg_p95 / cb_p95) * 100.0)
 
     unf = {(r["kind"], r["domain"], r["tag"]): r for r in read_csv("runs/phase6/unfixed_summary_all.csv")}
     fix = {(r["kind"], r["domain"], r["tag"]): r for r in read_csv("runs/phase6/summary_all.csv")}
 
-    fig, axes = plt.subplots(1, 2, figsize=(11.2, 3.25))
-    fig.subplots_adjust(left=0.055, right=0.985, top=0.85, bottom=0.20, wspace=0.24)
+    fig, axes = plt.subplots(1, 2, figsize=(11.4, 3.25))
+    fig.subplots_adjust(left=0.052, right=0.985, top=0.85, bottom=0.20, wspace=0.22)
 
     ax = axes[0]
-    ax.set_title("(a) Large-Batch ($BS=64$) Display Fidelity P95 Speedup")
-    ax.set_ylabel("End-to-End A100 P95 Speedup (%)")
+    ax.set_title("(a) Large-Batch ($BS=64$) Display Speedup vs. cuBLAS Full")
+    ax.set_ylabel("A100 P95 Speedup vs. cuBLAS Full (%)")
     ax.axhline(0, color=INK, lw=0.8)
-    w = 0.20
-    ax.bar(x6 - 1.5 * w, p5_skip, width=w, color=LGRAY, label="Skip FFN/Experts (Thresh.)")
-    ax.bar(x6 - 0.5 * w, p6_rank, width=w, color=GRAY, label="Parent-Score Prune")
-    ax.bar(x6 + 0.5 * w, p6_quota, width=w, color=BLUE, label="Elim. Quota (Ours)")
-    ax.bar(x6 + 1.5 * w, p6_mass, width=w, color=TEAL, label="Elim. Ragged Mass (Ours)")
-    for xi, vq, vm in zip(x6, p6_quota, p6_mass):
-        best_v = max(vq, vm)
-        best_x = xi + (0.5 * w if vq >= vm else 1.5 * w)
-        best_c = BLUE if vq >= vm else TEAL
-        ax.text(best_x, best_v + 0.8, f"+{best_v:.1f}%", ha="center", fontsize=7.3, color=best_c, weight="bold")
-    ax.set_xticks(x6, labels_6)
-    ax.set_ylim(-4.5, 42.0)
-    ax.legend(loc="upper right", ncol=2, frameon=False, fontsize=7.2)
+    ax.axvline(2.5, color=INK, ls=":", lw=0.9)
+    ax.axvspan(-0.5, 2.5, color=TEAL, alpha=0.06)
+    w = 0.25
+    # E2E OLMoE-6.9B-Rec bars (first 3 slots)
+    ax.bar(x9[:3], e2e_disp, width=0.52, color=TEAL, label="E2E OLMoE-6.9B-Rec Elim. (Ours)")
+    for xi, v in zip(x9[:3], e2e_disp):
+        ax.text(xi, v + 1.0, f"+{v:.1f}%", ha="center", fontsize=6.7, color=TEAL, weight="bold")
+    # 6 Frozen setups (slots 3..8) — unified vs. cuBLAS full!
+    ax.bar(x9[3:] - w, p5_skip, width=w, color=LGRAY, label="Skip FFN/Experts (Thresh.)")
+    ax.bar(x9[3:], p6_quota_cb, width=w, color=BLUE, label="Elim. Quota (Ours)")
+    ax.bar(x9[3:] + w, p6_rag_cb, width=w, color=ORANGE, label="Elim. Ragged (Ours)")
+    for xi, vq, vr in zip(x9[3:], p6_quota_cb, p6_rag_cb):
+        best_v = max(vq, vr)
+        best_x = xi if vq >= vr else xi + w
+        best_c = BLUE if vq >= vr else ORANGE
+        ax.text(best_x, best_v + 1.0, f"+{best_v:.1f}%", ha="center", fontsize=6.4, color=best_c, weight="bold")
+    ax.set_xticks(x9, labels_9, fontsize=6.9)
+    ax.set_ylim(-4.5, 48.5)
+    ax.legend(loc="upper right", ncol=2, frameon=False, fontsize=6.3)
 
     ax = axes[1]
     ax.set_title("(b) BF16 Split-K Drift Trap in Ragged Execution")
     ax.set_ylabel("Top-10 Exact-Order Match (%)")
+    labels_6 = ["Dense\nBaby", "Dense\nSports", "Dense\nML1M", "MoE\nBaby", "MoE\nSports", "MoE\nML1M"]
+    x6 = np.arange(6)
     ord_u, ord_f, chg_u = [], [], []
     for kind in ("dense", "moe"):
         for dom in domains:
@@ -308,12 +331,12 @@ def fig3_large_batch_main():
     ax.bar(x6 + w2 / 2, ord_f, width=w2, color=BLUE, label="Batch-Invariant Triton (0 swaps)")
     ax.axhline(95.0, color=INK, ls=":", lw=1.0, label="95% Display Bar")
     for xi, ou, of, cu in zip(x6, ord_u, ord_f, chg_u):
-        ax.text(xi - w2 / 2, ou + 1.8, f"{ou:.1f}%\n({cu})", ha="center", fontsize=6.7, color=RED)
-        ax.text(xi + w2 / 2, of + 1.8, f"{of:.1f}%\n(0)", ha="center", fontsize=6.9, color=BLUE, weight="bold")
-    ax.set_xticks(x6, labels_6)
+        ax.text(xi - w2 / 2, ou + 1.8, f"{ou:.1f}%\n({cu})", ha="center", fontsize=6.6, color=RED)
+        ax.text(xi + w2 / 2, of + 1.8, f"{of:.1f}%\n(0)", ha="center", fontsize=6.8, color=BLUE, weight="bold")
+    ax.set_xticks(x6, labels_6, fontsize=7.3)
     ax.set_ylim(0, 146)
     ax.set_yticks([0, 20, 40, 60, 80, 100])
-    ax.legend(loc="upper center", ncol=2, frameon=False, fontsize=7.1)
+    ax.legend(loc="upper center", ncol=2, frameon=False, fontsize=6.8)
 
     fig.savefig(OUT / "fig3_large_batch_main.pdf")
     plt.close(fig)
