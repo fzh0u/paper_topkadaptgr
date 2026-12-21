@@ -61,19 +61,21 @@ def fig1_moe_anatomy():
     f_sp = read_csv("runs/phase7/olmoe_div_sports.csv")
     e_of = read_csv("runs/phase7/olmoe_rec_funnel_office.csv")
     e_in = read_csv("runs/phase7/olmoe_rec_funnel_industrial.csv")
+    e_gm = json.loads((REPO / "runs/phase7/olmoe_rec_games_summary.json").read_text())["funnel"]
     a_full = read_csv("runs/phase7/ablate_funnel_all16_unfrozen_office.csv")
     a_lb = read_csv("runs/phase7/ablate_funnel_aux_010_office.csv")
-    ax.plot(layers, [float(r["eff_global"]) for r in f_sp], "o--", color=GRAY, lw=1.4, ms=3.0, label="Frozen OLMoE (Sports)")
-    ax.plot(layers, [float(r["eff_global"]) for r in e_of], "o-", color=BLUE, lw=1.9, ms=3.8, label="E2E Office ($\\lambda_{\\mathrm{aux}}=0.01$)")
-    ax.plot(layers, [float(r["eff_global"]) for r in e_in], "s-", color=TEAL, lw=1.7, ms=3.4, label="E2E Ind. ($\\lambda_{\\mathrm{aux}}=0.01$)")
-    ax.plot(layers, [float(r["eff_global"]) for r in a_full], "^-", color=RED, lw=1.6, ms=3.8, label="All 6.92B Unfrozen ($\\lambda=0.01$)")
-    ax.plot(layers, [float(r["eff_global"]) for r in a_lb], "d:", color=PLUM, lw=1.6, ms=3.4, label="10x Aux LB ($\\lambda_{\\mathrm{aux}}=0.10$)")
+    ax.plot(layers, [float(r["eff_global"]) for r in f_sp], "o--", color=GRAY, lw=1.3, ms=2.8, label="Frozen OLMoE (Sports)")
+    ax.plot(layers, [float(r["eff_global"]) for r in e_of], "o-", color=BLUE, lw=1.8, ms=3.5, label="E2E Office ($\\lambda_{\\mathrm{aux}}=0.01$)")
+    ax.plot(layers, [float(r["eff_global"]) for r in e_in], "s-", color=TEAL, lw=1.6, ms=3.2, label="E2E Ind. ($\\lambda_{\\mathrm{aux}}=0.01$)")
+    ax.plot(layers, e_gm, "v-", color=ORANGE, lw=1.6, ms=3.4, label="E2E Games ($\\lambda_{\\mathrm{aux}}=0.01$)")
+    ax.plot(layers, [float(r["eff_global"]) for r in a_full], "^-", color=RED, lw=1.5, ms=3.4, label="All 6.92B Unfrozen ($\\lambda=0.01$)")
+    ax.plot(layers, [float(r["eff_global"]) for r in a_lb], "d:", color=PLUM, lw=1.5, ms=3.2, label="10x Aux LB ($\\lambda_{\\mathrm{aux}}=0.10$)")
     ax.axvspan(-0.4, 2.4, color=ORANGE, alpha=0.08)
     ax.axvspan(4.5, 15.4, color=TEAL, alpha=0.06)
-    ax.text(1.0, 52.0, "User-\nDiverse", ha="center", fontsize=6.9, color=ORANGE, weight="bold")
+    ax.text(1.0, 52.0, "User-\nDiverse", ha="center", fontsize=6.6, color=ORANGE, weight="bold")
     ax.set_xticks([0, 3, 6, 9, 12, 15])
     ax.set_ylim(0, 62)
-    ax.legend(loc="upper right", frameon=False, fontsize=6.3)
+    ax.legend(loc="upper right", frameon=False, fontsize=5.9)
 
     # (b) Within-token Spearman X-ray across ALL layers on E2E OLMoE-6.9B-Rec (Off/Ind) + Frozen L15
     ax = axes[1]
@@ -102,11 +104,11 @@ def fig1_moe_anatomy():
     ax.set_ylim(0, 1.14)
     ax.legend(loc="upper left", frameon=False, fontsize=6.8)
 
-    # (c) Pre-Expert CausalJudge vs Post-Expert CASE Norm Oracle
+    # (c) Pre-Expert CausalJudge vs Post-Expert CASE Norm Oracle across 7 MoE setups (incl. Games & Shared-Expert!)
     ax = axes[2]
     ax.set_title("(c) Pre-Expert CausalJudge vs. CASE Oracle")
     ax.set_ylabel("Top-10 Exact-Order Match (%)")
-    bench_labels = ["Baby\nL15", "Sports\nL15", "ML1M\nL15", "E2E\nOff.", "E2E\nInd."]
+    bench_labels = ["Baby\nL15", "Sports\nL15", "ML1M\nL15", "E2E\nOff.", "E2E\nInd.", "E2E\nGam.", "Shared\n6L"]
     v_glob, v_rout, v_case, v_cj = [], [], [], []
     for dom in ("baby", "sports", "ml1m"):
         cv = read_csv(f"runs/phase7/case_vs_causal_{dom}.csv")
@@ -121,18 +123,29 @@ def fig1_moe_anatomy():
         v_rout.append(float(next(r["ord10"] for r in ef if r["schedule"] == "L14_15_m16" and r["strategy"] == "user_router")) * 100)
         v_case.append(float(next(r["ord10"] for r in ef if r["schedule"] == "L14_15_m16" and r["strategy"] == "user_norm_oracle")) * 100)
         v_cj.append(float(next(r["ord10"] for r in ef if r["schedule"] == "L14_15_m16" and r["strategy"] == "user_cj")) * 100)
-    xc = np.arange(5)
+    gm = json.loads((REPO / "runs/phase7/olmoe_rec_games_summary.json").read_text())["l1415_m16"]
+    v_glob.append(float(gm["global"]["ord"]))
+    v_rout.append(float(gm["router"]["ord"]))
+    v_case.append(float(gm["case"]["ord"]))
+    v_cj.append(float(gm["cj"]["ord"]))
+    sh_o = json.loads((REPO / "runs/phase7/shared_expert_6L_moe_office.json").read_text())["showdown"]
+    sh_i = json.loads((REPO / "runs/phase7/shared_expert_6L_moe_industrial.json").read_text())["showdown"]
+    v_glob.append(50.0 * (sh_o["global_m8"]["ord10"] + sh_i["global_m8"]["ord10"]))
+    v_rout.append(50.0 * (sh_o["router_m8"]["ord10"] + sh_i["router_m8"]["ord10"]))
+    v_case.append(50.0 * (sh_o["case_m8"]["ord10"] + sh_i["case_m8"]["ord10"]))
+    v_cj.append(50.0 * (sh_o["cj_m8"]["ord10"] + sh_i["cj_m8"]["ord10"]))
+    xc = np.arange(7)
     w = 0.20
     ax.bar(xc - 1.5 * w, v_glob, width=w, color=LGRAY, label="Global Static")
     ax.bar(xc - 0.5 * w, v_rout, width=w, color=GRAY, label="User Router")
     ax.bar(xc + 0.5 * w, v_case, width=w, color=ORANGE, label="CASE Norm (Post UB)")
     ax.bar(xc + 1.5 * w, v_cj, width=w, color=TEAL, label="CausalJudge (Ours)")
     for xi, vj in zip(xc, v_cj):
-        ax.text(xi + 1.5 * w, vj + 1.8, f"{vj:.0f}%", ha="center", fontsize=7.0, color=TEAL, weight="bold")
-    ax.set_xticks(xc, bench_labels, fontsize=7.6)
-    ax.set_ylim(0, 122)
+        ax.text(xi + 1.5 * w, vj + 1.8, f"{vj:.0f}%", ha="center", fontsize=6.4, color=TEAL, weight="bold")
+    ax.set_xticks(xc, bench_labels, fontsize=6.8)
+    ax.set_ylim(0, 132)
     ax.set_yticks([0, 25, 50, 75, 100])
-    ax.legend(loc="upper left", ncol=2, frameon=False, fontsize=6.8)
+    ax.legend(loc="upper left", ncol=2, frameon=False, fontsize=6.3)
 
     fig.savefig(OUT / "fig1_moe_anatomy.pdf")
     plt.close(fig)
@@ -271,11 +284,11 @@ def fig3_large_batch_main():
 
 
 def fig4_e2e_rec():
-    """Fig 4: (a) Clean TRUE FULL 3-Step End-to-End (Prefill+S1+S2+S3+Top10) OLMoE-6.9B-Rec A100 Speedups (BS=1..64)
-    comparing Elim vs Router-Cap+Elim vs BF16 CausalJudge+Elim (Step-2 full experts, Step-3 funnel),
+    """Fig 4: (a) Full Prefill-to-Slate Head-to-Head & Composed Benchmark vs Target-Distilled AtSpeed
+    on E2E OLMoE-6.9B-Rec (Office & Industrial avg, BS=1..64),
     (b) End-to-End 5-Step MiniOneRec (Qwen2-1.5B, BS=32) A100 P95 Speedups."""
-    f_off = read_csv("runs/phase7/v4_clean_bench_office.csv")
-    f_ind = read_csv("runs/phase7/v4_clean_bench_industrial.csv")
+    a_off = read_csv("runs/phase7/v7_atspeed_h2h_office.csv")
+    a_ind = read_csv("runs/phase7/v7_atspeed_h2h_industrial.csv")
 
     off5 = {r["tag"]: r for r in read_csv("runs/phase6/mini5_results_office.csv")}
     ind5 = {r["tag"]: r for r in read_csv("runs/phase6/mini5_results_industrial.csv")}
@@ -283,31 +296,43 @@ def fig4_e2e_rec():
     fig, axes = plt.subplots(1, 2, figsize=(11.2, 3.25))
     fig.subplots_adjust(left=0.055, right=0.985, top=0.85, bottom=0.20, wspace=0.24)
 
-    # (a) Clean TRUE FULL 3-Step End-to-End (Prefill + Step 1 + Step 2 + Step 3 + Top-10 Sort!)
+    # (a) Full Prefill-to-Slate Head-to-Head vs Target-Distilled AtSpeed (BS=1..64, Off/Ind avg)
     ax = axes[0]
-    ax.set_title("(a) Full E2E OLMoE-6.9B-Rec (Prefill+S1+S2+S3)")
+    ax.set_title("(a) Full E2E OLMoE-6.9B-Rec vs. Distilled AtSpeed")
     ax.set_xlabel("Serving Batch Size ($BS$)")
-    ax.set_ylabel("Full E2E A100 P50 Speedup (%)")
+    ax.set_ylabel("Full Prefill-to-Slate Speedup (%)")
     bss = [1, 4, 8, 16, 32, 64]
-    def gs(rows, mode):
-        return [float(next(r["speed_p50"] for r in rows if int(r["batch"]) == b and r["mode"] == mode)) for b in bss]
-    ax.plot(bss, gs(f_off, "router_disp_e2e"), "o-", color=BLUE, lw=2.0, ms=4.5, label="Off. Display (R-Cap+Elim, 95.1% ord, $\\Delta$N=0)")
-    ax.plot(bss, gs(f_ind, "router_disp_e2e"), "s--", color=TEAL, lw=1.9, ms=4.3, label="Ind. Display (R-Cap+Elim, 97.6% ord, $\\Delta$N=0)")
-    ax.plot(bss, gs(f_off, "elim_pool_e2e"), "^:", color=ORANGE, lw=1.8, ms=4.4, label="Off. Pool (Plain Elim, 98.7% ov)")
-    ax.plot(bss, gs(f_off, "router_pool_e2e"), "d-", color=PLUM, lw=2.0, ms=4.6, label="Off. Pool (R-Cap+Elim, 98.6% ov)")
-    ax.plot(bss, gs(f_ind, "unified_pool_e2e"), "v-", color=RED, lw=1.9, ms=4.5, label="Ind. Unified Pool (BF16 CJ+Elim, +5pp ord)")
+    def gavg(col):
+        return [
+            0.5 * (
+                float(next(r[col] for r in a_off if int(r["batch"]) == b))
+                + float(next(r[col] for r in a_ind if int(r["batch"]) == b))
+            )
+            for b in bss
+        ]
+    ax.axhline(0, color=INK, lw=0.8)
+    ax.axvspan(0.85, 11.5, color=ORANGE, alpha=0.06)
+    ax.axvspan(11.5, 118.0, color=BLUE, alpha=0.06)
+    ax.plot(bss, gavg("at32_spd"), "s--", color=GRAY, lw=1.7, ms=4.2, label="AtSpeed32 (75–85% ov)")
+    ax.plot(bss, gavg("at48_spd"), "x:", color=RED, lw=1.7, ms=4.6, label="AtSpeed48 (82–90% ov)")
+    ax.plot(bss, gavg("at32_funnel_spd"), "^-", color=ORANGE, lw=2.0, ms=4.6, label="AtSpeed32 + Funnel (+4–6pp)")
+    ax.plot(bss, gavg("ours_disp_spd"), "o-", color=BLUE, lw=2.0, ms=4.5, label="Ours-Disp (99.8% ov, $\\Delta$N=0)")
+    ax.plot(bss, gavg("ours_funnel_pool_spd"), "d-", color=TEAL, lw=2.1, ms=4.6, label="Ours-Funnel+Pool (98.8% ov)")
     ax.set_xscale("log", base=2)
     ax.set_xticks(bss, [str(b) for b in bss])
-    ax.set_xlim(0.85, 118)
-    ax.set_ylim(0, 41)
-    ax.annotate("+2.2–2.8pp\nvs. Elim", xy=(8, 13.6), xytext=(4.5, 20.5),
-                ha="center", fontsize=6.2, color=PLUM, weight="bold",
-                arrowprops=dict(arrowstyle="->", color=PLUM, lw=0.9))
-    ax.text(68, 32.7, "+32.7%", ha="left", va="center", fontsize=6.9, color=PLUM, weight="bold")
-    ax.text(68, 27.8, "+27.8%", ha="left", va="center", fontsize=6.8, color=RED, weight="bold")
-    ax.text(68, 24.5, "+24.5%", ha="left", va="center", fontsize=6.9, color=BLUE, weight="bold")
-    ax.text(68, 20.0, "+20.0%", ha="left", va="center", fontsize=6.8, color=TEAL, weight="bold")
-    ax.legend(loc="upper left", frameon=False, fontsize=5.9)
+    ax.set_xlim(0.85, 132)
+    ax.set_ylim(-9.0, 56.0)
+    ax.text(2.4, 34.8, "Low-BS: Composes\n(+3.6–5.8pp)", ha="center", fontsize=6.3, color=ORANGE, weight="bold")
+    ax.text(32.0, 34.8, "High-BS: Zero-Drafter\n3.2–3.8× AtSpeed32", ha="center", fontsize=6.3, color=TEAL, weight="bold")
+    v_fp64 = gavg("ours_funnel_pool_spd")[-1]
+    v_dp64 = gavg("ours_disp_spd")[-1]
+    v_at32_64 = gavg("at32_spd")[-1]
+    v_at48_64 = gavg("at48_spd")[-1]
+    ax.text(68, v_fp64, f"+{v_fp64:.1f}%", ha="left", va="center", fontsize=6.8, color=TEAL, weight="bold")
+    ax.text(68, v_dp64, f"+{v_dp64:.1f}%", ha="left", va="center", fontsize=6.8, color=BLUE, weight="bold")
+    ax.text(68, v_at32_64, f"+{v_at32_64:.1f}%", ha="left", va="center", fontsize=6.5, color=GRAY)
+    ax.text(68, v_at48_64, f"{v_at48_64:.1f}%", ha="left", va="center", fontsize=6.5, color=RED)
+    ax.legend(loc="upper center", ncol=2, frameon=False, fontsize=5.8)
 
     # (b) End-to-End 5-Step MiniOneRec
     ax = axes[1]
